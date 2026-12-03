@@ -50,9 +50,12 @@ Most streaming sites — **movy.sx** included — send `X-Frame-Options` / `Cont
 
 - Web tiles have a **view mode**: `⚡ proxy` (default for MOVY), `direct` (plain iframe) or `↗ external` (default browser).
 - In **proxy** mode the tile's iframe loads `/webview/<tileId>/…`. The launcher relays every request to the site, **strips the framing headers**, and rewrites the HTML/CSS/HLS URLs (plus `href`/`src`/`action`/`poster`/`srcset`, `@import`, `url()`, `<meta refresh>`, playlist lines) so links, scripts, styles and video stay inside the proxy.
-- An injected shim (`public/js/webview-shim.js`) keeps client-side navigation, `fetch`/XHR, forms, `window.open`, iframe `src` and the History API pointed back through the proxy, and a per-tile **cookie jar** preserves logins/sessions.
+- **Embedded video players work**: third-party player iframes (the usual reason a movie won't load) are treated as *navigational* and always relayed through the proxy's `__u/` catch-all, so their own framing headers are stripped too. Nested documents get their own rewrite context, so a player-inside-a-player stays inside the launcher.
+- An injected shim (`public/js/webview-shim.js`) keeps client-side navigation, `fetch`/XHR, forms, `window.open`, iframe/`video`/`source` `src`, dynamically-inserted nodes (via `MutationObserver`) and the History API pointed back through the proxy, and a per-tile **cookie jar** preserves logins/sessions. **POST/PUT/PATCH/DELETE** are forwarded, so logins and form submits work.
+- The proxy sends a browser `User-Agent` and sets `Referer` to the origin's root — many media hosts hotlink-guard on these.
+- A small **in-memory LRU cache** (≤48 MB) stores rewritten static assets (css/js/images/fonts) so repeat page loads are fast.
 - Media and byte-range requests stream through untouched (seeking works); responses over 24 MiB are passed through without rewriting.
-- If a video stream still refuses to play (some hosts check the request origin), open the tile's ✎ Edit and tick **"Route all media through launcher"** — this forces *every* media request through the proxy's `__u/` catch-all at the cost of extra bandwidth.
+- If a video stream *still* refuses to play, open the tile's ✎ Edit and tick **"Route all media through launcher"** (`webProxyAll`) — this forces *every* request, including cross-origin stream hosts and playlist segments, through the proxy at the cost of extra bandwidth. **It is on by default for the MOVY tile**, since streaming sites routinely block requests that come from the launcher origin. Picking `⚡ proxy` in the form auto-ticks it.
 - `↗ External` remains as a last-resort fallback for anything the proxy can't handle.
 
 > Note: this relays traffic through the launcher process on your own machine. It's meant for personal use with sites you're entitled to access; respect each site's terms of service and your local laws.

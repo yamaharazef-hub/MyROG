@@ -196,8 +196,8 @@ function seedDemoIfNeeded() {
       name: 'MOVY — Movies & TV',
       category: 'Streaming',
       webMode: 'proxy',
-      webProxyAll: false,
-      notes: 'Streaming site — plays inside the launcher via the built-in proxy player. Video trouble? ✎ Edit → tick "Route all media through launcher".',
+      webProxyAll: true,
+      notes: 'Streaming site — plays inside the launcher via the built-in proxy player (embedded players and media are relayed too). Video trouble? ✎ Edit → toggle "Route all media through launcher".',
       source: { type: 'web', target: 'https://www.movy.sx/', args: '', cwd: '' }
     }
   ];
@@ -231,6 +231,7 @@ function migrateWebModes() {
   // tile back to in-launcher playback. Tiles the user configured themselves
   // (any explicit webMode) are left untouched.
   const lib = store.getLibrary();
+  const settings = store.getSettings();
   let changed = false;
   for (const g of lib.games) {
     if (!g.source || g.source.type !== 'web' || g.webMode) continue;
@@ -241,7 +242,25 @@ function migrateWebModes() {
       changed = true;
     }
   }
-  if (changed) console.log('[myrog] migrated MOVY tile → proxy player (plays inside the launcher)');
+  // v1.2.0: the seeded MOVY tile gets "route all media" by default — third-party
+  // player embeds and stream hosts routinely block/CORS-stall requests that come
+  // from the launcher origin, so relaying everything is what makes playback work.
+  // One-time: users can turn it off afterwards and it will not be re-flipped.
+  if (!settings.proxyAllSeeded) {
+    for (const g of lib.games) {
+      if (
+        g.source && g.source.type === 'web' && g.webMode === 'proxy' && !g.webProxyAll &&
+        /movy/i.test(String(g.name)) && /movy\.sx/i.test(String(g.source.target || ''))
+      ) {
+        g.webProxyAll = true;
+        store.upsertGame(g);
+        changed = true;
+      }
+    }
+    settings.proxyAllSeeded = true;
+    store.saveSettings(settings);
+  }
+  if (changed) console.log('[myrog] web-tile migrations applied (proxy player + route-all media)');
 }
 
 /* ------------------------------------------------------------------ */
@@ -253,7 +272,7 @@ async function handleApi(req, res, pathname, searchParams) {
 
   /* --- health / state --- */
   if (method === 'GET' && pathname === '/api/health') {
-    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.1.0', platform: process.platform });
+    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.2.0', platform: process.platform });
   }
 
   if (method === 'GET' && pathname === '/api/state') {
@@ -600,7 +619,11 @@ const server = http.createServer(async (req, res) => {
   try {
     if (pathname === '/api' || pathname.startsWith('/api/')) {
       await handleApi(req, res, pathname, url.searchParams);
-    } else if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/webview/')) {
+    } else if (
+      pathname.startsWith('/webview/') &&
+      (req.method === 'GET' || req.method === 'HEAD' || req.method === 'POST' ||
+        req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE')
+    ) {
       await handleWebview(req, res, pathname);
     } else if (req.method === 'GET' || req.method === 'HEAD') {
       serveStatic(req, res, pathname);
