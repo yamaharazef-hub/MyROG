@@ -1,0 +1,21 @@
+{
+  "name": "myrog-launcher",
+  "version": "1.0.0",
+  "description": "MyROG Launcher — an open, controller-friendly game launcher for ASUS ROG Ally (X / Z2). Add games from any source: executables, shortcuts, Steam/Epic/GOG URIs, command lines, emulators.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "rog-ally",
+    "launcher",
+    "game-launcher",
+    "steam",
+    "emulator"
+  ],
+  "license": "MIT"
+}

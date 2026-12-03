@@ -1,0 +1,438 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * MyROG Launcher — zero-dependency Node.js server.
+ *
+ * Serves the launcher UI and a small JSON API for:
+ *   - library CRUD (games from ANY source: exe, .lnk, URIs, commands)
+ *   - launching games + running-process tracking + playtime
+ *   - Steam library import (appmanifest parsing, multi-library)
+ *   - folder scanning for executables / shortcuts
+ *   - cover image upload
+ */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const store = require('./lib/store');
+const launch = require('./lib/launch');
+const steamLib = require('./lib/steam');
+const scanLib = require('./lib/scan');
+
+const PORT = Number(process.env.PORT || 8383);
+const HOST = process.env.HOST || '0.0.0.0';
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const MAX_BODY = 12 * 1024 * 1024; // 12 MB — enough for cover uploads
+const NO_DEMO = process.env.MYROG_NO_DEMO === '1' || process.env.MYROG_NO_DEMO === 'true';
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2'
+};
+
+/* ------------------------------------------------------------------ */
+/* helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+function httpError(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(body)
+  });
+  res.end(body);
+}
+
+function sendFail(res, err) {
+  const status = err && err.status ? err.status : 500;
+  if (status >= 500) console.error('[myrog]', err);
+  sendJson(res, status, { error: (err && err.message) || 'Internal server error' });
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY) {
+        reject(httpError(413, 'Payload too large (max 12 MB)'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJsonBody(req) {
+  const buf = await readBody(req);
+  if (!buf.length) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch (_) {
+    throw httpError(400, 'Invalid JSON body');
+  }
+}
+
+function cleanStr(v, max) {
+  return typeof v === 'string' ? v.slice(0, max || 4000) : '';
+}
+
+const GAME_TYPES = new Set(['exe', 'uri', 'command']);
+const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
+const COVER_ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
+
+/* ------------------------------------------------------------------ */
+/* game normalization                                                  */
+/* ------------------------------------------------------------------ */
+
+function makeGame(body, base) {
+  base = base || {};
+  const id = ID_RE.test(body.id || '') ? body.id : (base.id || crypto.randomUUID());
+  const srcIn = body.source && typeof body.source === 'object' ? body.source : base.source || {};
+  const type = GAME_TYPES.has(srcIn.type) ? srcIn.type : 'exe';
+  const name = cleanStr(body.name !== undefined ? body.name : base.name, 120).trim();
+  const game = {
+    id,
+    name: name || 'Untitled',
+    category:
+      cleanStr(body.category !== undefined ? body.category : base.category, 40).trim() ||
+      store.getSettings().defaultCategory ||
+      'Other',
+    favorite: body.favorite !== undefined ? !!body.favorite : !!base.favorite,
+    notes: cleanStr(body.notes !== undefined ? body.notes : base.notes, 2000),
+    source: {
+      type,
+      target: cleanStr(srcIn.target !== undefined ? srcIn.target : base.source && base.source.target, 1000).trim(),
+      args: cleanStr(srcIn.args !== undefined ? srcIn.args : base.source && base.source.args, 1000),
+      cwd: cleanStr(srcIn.cwd !== undefined ? srcIn.cwd : base.source && base.source.cwd, 1000)
+    },
+    coverUrl: cleanStr(body.coverUrl !== undefined ? body.coverUrl : base.coverUrl, 500).trim(),
+    coverFile: cleanStr(body.coverFile !== undefined ? body.coverFile : base.coverFile, 200).trim(),
+    createdAt: Number.isFinite(body.createdAt) ? body.createdAt : base.createdAt || Date.now(),
+    lastPlayedAt: Number.isFinite(body.lastPlayedAt) ? body.lastPlayedAt : base.lastPlayedAt || 0,
+    playSeconds: Number.isFinite(body.playSeconds) ? Math.max(0, body.playSeconds) : base.playSeconds || 0,
+    launchCount: Number.isFinite(body.launchCount) ? Math.max(0, body.launchCount) : base.launchCount || 0
+  };
+  if (!game.source.target) throw httpError(400, 'A target (path, URI or command) is required.');
+  if (game.coverUrl && !/^(https?:|file:|\/)/i.test(game.coverUrl)) game.coverUrl = '';
+  return game;
+}
+
+/* ------------------------------------------------------------------ */
+/* demo seeding (first run only)                                       */
+/* ------------------------------------------------------------------ */
+
+function seedDemoIfNeeded() {
+  const lib = store.getLibrary();
+  const settings = store.getSettings();
+  if (NO_DEMO || settings.demoSeeded || lib.games.length > 0) return;
+  const cdn = 'https://cdn.cloudflare.steamstatic.com/steam/apps/';
+  const demos = [
+    {
+      name: 'Counter-Strike 2',
+      category: 'Demo',
+      coverUrl: cdn + '730/header.jpg',
+      notes: 'Sample tile from the MyROG demo library — delete me.',
+      source: { type: 'uri', target: 'steam://rungameid/730', args: '', cwd: '' }
+    },
+    {
+      name: 'Dota 2',
+      category: 'Demo',
+      coverUrl: cdn + '570/header.jpg',
+      notes: 'Sample tile from the MyROG demo library — delete me.',
+      source: { type: 'uri', target: 'steam://rungameid/570', args: '', cwd: '' }
+    },
+    {
+      name: 'Demo: 10s countdown',
+      category: 'Demo',
+      notes: 'Runs a shell command — shows live "running" state + playtime. Delete me.',
+      source: { type: 'command', target: 'sleep 10 || timeout /t 10', args: '', cwd: '' }
+    }
+  ];
+  for (const d of demos) store.upsertGame(makeGame(d));
+  settings.demoSeeded = true;
+  store.saveSettings(settings);
+  console.log('[myrog] seeded demo tiles (category "Demo") — delete them anytime');
+}
+
+/* ------------------------------------------------------------------ */
+/* routes                                                              */
+/* ------------------------------------------------------------------ */
+
+async function handleApi(req, res, pathname, searchParams) {
+  const method = req.method;
+
+  /* --- health / state --- */
+  if (method === 'GET' && pathname === '/api/health') {
+    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.0.0', platform: process.platform });
+  }
+
+  if (method === 'GET' && pathname === '/api/state') {
+    return sendJson(res, 200, {
+      games: store.getLibrary().games,
+      settings: store.getSettings(),
+      running: launch.listRunning(),
+      dataDir: store.DATA_DIR,
+      serverTime: Date.now()
+    });
+  }
+
+  /* --- settings --- */
+  if (method === 'PATCH' && pathname === '/api/settings') {
+    const body = await readJsonBody(req);
+    const patch = {};
+    if (typeof body.deviceLabel === 'string') patch.deviceLabel = body.deviceLabel.slice(0, 80);
+    if (typeof body.accent === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.accent)) patch.accent = body.accent;
+    if (typeof body.steamPath === 'string') patch.steamPath = body.steamPath.slice(0, 500);
+    if (typeof body.defaultCategory === 'string') patch.defaultCategory = body.defaultCategory.slice(0, 40) || 'Other';
+    return sendJson(res, 200, { settings: store.saveSettings(patch) });
+  }
+
+  /* --- games CRUD --- */
+  if (method === 'POST' && pathname === '/api/games') {
+    const body = await readJsonBody(req);
+    const game = makeGame(body);
+    store.upsertGame(game);
+    return sendJson(res, 201, { game });
+  }
+
+  if (method === 'POST' && pathname === '/api/games/bulk') {
+    const body = await readJsonBody(req);
+    if (!Array.isArray(body.games)) throw httpError(400, 'games array required');
+    if (body.games.length > 500) throw httpError(400, 'Too many games in one batch (max 500)');
+    const existing = store.getLibrary().games;
+    const seen = new Set(existing.map((g) => g.source.type + ':' + g.source.target.toLowerCase()));
+    const added = [];
+    let skipped = 0;
+    for (const item of body.games) {
+      let game;
+      try {
+        game = makeGame(item);
+      } catch (_) {
+        skipped++;
+        continue;
+      }
+      const key = game.source.type + ':' + game.source.target.toLowerCase();
+      if (seen.has(key)) { skipped++; continue; }
+      seen.add(key);
+      store.upsertGame(game);
+      added.push(game);
+    }
+    return sendJson(res, 201, { added, skipped });
+  }
+
+  let m = /^\/api\/games\/([A-Za-z0-9_-]{6,64})$/.exec(pathname);
+  if (m) {
+    const id = m[1];
+    const existing = store.getGame(id);
+    if (method === 'PATCH') {
+      if (!existing) throw httpError(404, 'Game not found');
+      const body = await readJsonBody(req);
+      const game = makeGame(body, existing);
+      game.id = id; // id is immutable
+      store.upsertGame(game);
+      return sendJson(res, 200, { game });
+    }
+    if (method === 'DELETE') {
+      if (!existing) throw httpError(404, 'Game not found');
+      store.removeGame(id);
+      store.deleteCoverFile(existing.coverFile);
+      return sendJson(res, 200, { ok: true });
+    }
+  }
+
+  m = /^\/api\/games\/([A-Za-z0-9_-]{6,64})\/launch$/.exec(pathname);
+  if (m && method === 'POST') {
+    const game = store.getGame(m[1]);
+    if (!game) throw httpError(404, 'Game not found');
+    const body = await readJsonBody(req).catch(() => ({}));
+    const result = launch.launchGame(game, { args: body.args });
+    return sendJson(res, 200, result);
+  }
+
+  /* --- whole-library reset --- */
+  if (method === 'DELETE' && pathname === '/api/library') {
+    for (const g of store.getLibrary().games) store.deleteCoverFile(g.coverFile);
+    store.getLibrary().games = [];
+    store.saveLibrary();
+    const settings = store.getSettings();
+    settings.demoSeeded = false;
+    store.saveSettings(settings);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  /* --- Steam import --- */
+  if (method === 'POST' && pathname === '/api/scan/steam') {
+    const body = await readJsonBody(req);
+    const steamPath = cleanStr(body.path, 500).trim() || store.getSettings().steamPath;
+    const result = steamLib.scanSteam(steamPath, { withExes: body.withExes !== false });
+    // remember the path that worked
+    store.saveSettings({ steamPath: result.root });
+    return sendJson(res, 200, result);
+  }
+
+  /* --- folder scan --- */
+  if (method === 'POST' && pathname === '/api/scan/folder') {
+    const body = await readJsonBody(req);
+    const result = scanLib.scanFolder(cleanStr(body.path, 1000).trim(), {
+      exts: body.exts,
+      max: body.max
+    });
+    return sendJson(res, 200, result);
+  }
+
+  /* --- cover upload --- */
+  m = /^\/api\/covers\/([A-Za-z0-9_-]{6,64})$/.exec(pathname);
+  if (m && method === 'POST') {
+    const id = m[1];
+    const game = store.getGame(id);
+    if (!game) throw httpError(404, 'Game not found — save the game before uploading a cover');
+    const body = await readJsonBody(req);
+    const dataUrl = cleanStr(body.dataUrl, 14 * 1024 * 1024);
+    const match = /^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl);
+    if (!match) throw httpError(400, 'Expected a base64 image data URL (png/jpeg/webp/gif)');
+    const ext = match[1] === 'jpg' ? 'jpeg' : match[1];
+    const buf = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+    if (!buf.length || buf.length > 10 * 1024 * 1024) throw httpError(400, 'Image empty or too large (max 10 MB)');
+    fs.mkdirSync(store.COVERS_DIR, { recursive: true });
+    const fileName = id + '.' + ext;
+    fs.writeFileSync(path.join(store.COVERS_DIR, fileName), buf);
+    const old = game.coverFile;
+    game.coverFile = fileName;
+    game.coverUrl = '';
+    store.upsertGame(game);
+    if (old && old !== fileName) store.deleteCoverFile(old);
+    return sendJson(res, 200, { coverFile: fileName, url: '/covers/' + fileName });
+  }
+
+  /* --- drive / path helpers --- */
+  if (method === 'GET' && pathname === '/api/drives') {
+    const out = [];
+    if (process.platform === 'win32') {
+      for (let c = 67; c <= 90; c++) {
+        const letter = String.fromCharCode(c) + ':\\';
+        try {
+          if (fs.existsSync(letter)) out.push({ path: letter, label: 'Drive ' + letter });
+        } catch (_) { /* ignore */ }
+      }
+    } else {
+      const home = require('os').homedir();
+      out.push({ path: home, label: 'Home (~)' });
+      out.push({ path: store.DATA_DIR, label: 'MyROG data' });
+      out.push({ path: '/', label: 'Root' });
+    }
+    return sendJson(res, 200, { drives: out });
+  }
+
+  throw httpError(404, 'Unknown API route: ' + method + ' ' + pathname);
+}
+
+/* ------------------------------------------------------------------ */
+/* static files                                                        */
+/* ------------------------------------------------------------------ */
+
+function serveFile(res, filePath, headers) {
+  const ext = path.extname(filePath).toLowerCase();
+  const stat = fs.statSync(filePath);
+  res.writeHead(200, Object.assign({
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Content-Length': stat.size
+  }, headers || {}));
+  fs.createReadStream(filePath).pipe(res);
+}
+
+function serveStatic(req, res, pathname) {
+  let rel;
+  try {
+    rel = decodeURIComponent(pathname);
+  } catch (_) {
+    return sendFail(res, httpError(400, 'Bad path'));
+  }
+  if (rel === '/') rel = '/index.html';
+
+  if (rel.startsWith('/covers/')) {
+    const file = rel.slice('/covers/'.length);
+    if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9]{3,5}$/.test(file)) return sendFail(res, httpError(400, 'Bad cover name'));
+    const full = path.join(store.COVERS_DIR, file);
+    if (!fs.existsSync(full)) return sendFail(res, httpError(404, 'Cover not found'));
+    return serveFile(res, full, { 'Cache-Control': 'public, max-age=86400' });
+  }
+
+  const full = path.normalize(path.join(PUBLIC_DIR, rel));
+  if (full !== PUBLIC_DIR && !full.startsWith(PUBLIC_DIR + path.sep)) {
+    return sendFail(res, httpError(403, 'Forbidden'));
+  }
+  if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+    // SPA fallback → index.html for non-file routes
+    const index = path.join(PUBLIC_DIR, 'index.html');
+    if (fs.existsSync(index)) return serveFile(res, index);
+    return sendFail(res, httpError(404, 'Not found'));
+  }
+  const isHtml = full.endsWith('.html');
+  return serveFile(res, full, { 'Cache-Control': isHtml ? 'no-store' : 'public, max-age=300' });
+}
+
+/* ------------------------------------------------------------------ */
+/* server                                                              */
+/* ------------------------------------------------------------------ */
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const pathname = url.pathname;
+  try {
+    if (pathname === '/api' || pathname.startsWith('/api/')) {
+      await handleApi(req, res, pathname, url.searchParams);
+    } else if (req.method === 'GET' || req.method === 'HEAD') {
+      serveStatic(req, res, pathname);
+    } else {
+      throw httpError(405, 'Method not allowed');
+    }
+  } catch (err) {
+    if (!res.headersSent) sendFail(res, err);
+    else try { res.end(); } catch (_) { /* ignore */ }
+  }
+});
+
+store.load();
+seedDemoIfNeeded();
+
+server.listen(PORT, HOST, () => {
+  console.log('');
+  console.log('  __  __ _____ ____   ____       _             ');
+  console.log(' |  \\/  | ____|  _ \\ / ___| __ _| |_ __ _  ___  ');
+  console.log(' | |\\/| |  _| | |_) | |  _ / _` | __/ _` |/ _ \\ ');
+  console.log(' | |  | | |___|  _ <| |_| | (_| | || (_| | (_) |');
+  console.log(' |_|  |_|_____|_| \\_\\____|\\__,_|\\__\\__,_|\\___/  ');
+  console.log('');
+  console.log('  MyROG Launcher  ·  built for ROG Ally (X / Z2)');
+  console.log('  →  http://localhost:' + PORT);
+  console.log('  →  listening on ' + HOST + ':' + PORT);
+  console.log('  →  data directory: ' + store.DATA_DIR);
+  console.log('');
+});
+
+process.on('SIGINT', () => {
+  console.log('\n[myrog] shutting down');
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
+});

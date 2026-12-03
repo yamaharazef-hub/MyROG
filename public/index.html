@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>MyROG Launcher</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0d12'/%3E%3Cpath d='M14 46 L26 18 L32 32 L38 18 L50 46 L40 46 L34 30 L28 46 Z' fill='%23ff0033'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 64 64" width="38" height="38">
+            <rect width="64" height="64" rx="14" fill="rgba(255,255,255,0.06)"></rect>
+            <path d="M14 46 L26 18 L32 32 L38 18 L50 46 L40 46 L34 30 L28 46 Z" fill="var(--accent)"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>MYROG <span>LAUNCHER</span></h1>
+          <div class="device-tag" id="deviceTag">ROG Ally X · Z2</div>
+        </div>
+      </div>
+
+      <div class="search">
+        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M10 2a8 8 0 1 0 4.9 14.3l5.4 5.4 1.4-1.4-5.4-5.4A8 8 0 0 0 10 2zm0 2a6 6 0 1 1 0 12 6 6 0 0 1 0-12z"/></svg>
+        <input id="searchInput" type="search" placeholder="Search library…  ( / )" autocomplete="off" spellcheck="false">
+      </div>
+
+      <div class="top-actions">
+        <button id="btnAdd" class="btn primary" title="Add a game from any source (N)">＋ Add Game</button>
+        <button id="btnSteam" class="btn" title="Import installed Steam games">Steam</button>
+        <button id="btnFolder" class="btn" title="Scan a folder for .exe / .lnk files">Folder</button>
+        <button id="btnSettings" class="btn icon" title="Settings">⚙</button>
+        <button id="btnFull" class="btn icon" title="Fullscreen (Start on controller)">⛶</button>
+        <div class="clock">
+          <div id="clockTime">--:--</div>
+          <div id="battery" class="battery" hidden></div>
+        </div>
+      </div>
+    </header>
+
+    <nav class="filters" id="filterBar" aria-label="Library filters">
+      <!-- chips rendered by app.js -->
+    </nav>
+
+    <main id="main">
+      <section id="recentStrip" class="recent" hidden>
+        <h2>Recently played</h2>
+        <div id="recentRow" class="recent-row"></div>
+      </section>
+
+      <div class="grid-head">
+        <span id="resultCount" class="muted"></span>
+        <label class="sort-label muted">Sort
+          <select id="sortSelect">
+            <option value="recent">Recently played</option>
+            <option value="name">Name A–Z</option>
+            <option value="added">Recently added</option>
+            <option value="playtime">Most played</option>
+            <option value="launches">Most launched</option>
+          </select>
+        </label>
+      </div>
+
+      <section id="grid" class="grid" aria-label="Game library"></section>
+
+      <div id="emptyState" class="empty" hidden>
+        <div class="empty-card">
+          <div class="empty-mark" aria-hidden="true">◢◤</div>
+          <h2>Your library is empty</h2>
+          <p>Add games from <strong>any</strong> source — Steam, Epic, GOG, emulators,
+             portable/modded builds, or any <code>.exe</code> on your device.</p>
+          <div class="empty-actions">
+            <button class="btn primary" id="emptyAdd">＋ Add Game</button>
+            <button class="btn" id="emptySteam">Import Steam library</button>
+            <button class="btn" id="emptyFolder">Scan a folder</button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <footer class="hints" id="hintsBar">
+      <span class="hint-group">
+        <b>Controller</b>
+        <span class="key">A</span> Play
+        <span class="key">X</span> Edit
+        <span class="key">Y</span> Favorite
+        <span class="key">B</span> Back
+        <span class="key">Start</span> Fullscreen
+        <span class="key">View</span> Hide hints
+      </span>
+      <span class="hint-group">
+        <b>Keyboard</b>
+        <span class="key">←→↑↓</span> Move
+        <span class="key">Enter</span> Play
+        <span class="key">/</span> Search
+        <span class="key">N</span> New
+        <span class="key">Esc</span> Back
+      </span>
+    </footer>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script src="/js/app.js"></script>
+  <script src="/js/gamepad.js"></script>
+</body>
+</html>
