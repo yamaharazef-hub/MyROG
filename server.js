@@ -21,6 +21,7 @@ const steamLib = require('./lib/steam');
 const scanLib = require('./lib/scan');
 const webview = require('./lib/webview');
 const browsers = require('./lib/browsers');
+const jellyfin = require('./lib/jellyfin');
 
 const PORT = Number(process.env.PORT || 8383);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -328,8 +329,15 @@ async function handleApi(req, res, pathname, searchParams) {
     return sendJson(res, 200, browsers.getBrowsers());
   }
 
+  // v1.4.0: look for a Jellyfin media server and add it as a library tile
+  if (method === 'POST' && pathname === '/api/scan/jellyfin') {
+    const body = await readJsonBody(req).catch(() => ({}));
+    const result = await jellyfin.scan(store, typeof body.url === 'string' ? body.url : null);
+    return sendJson(res, 200, result);
+  }
+
   if (method === 'GET' && pathname === '/api/health') {
-    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.3.0', platform: process.platform });
+    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.4.0', platform: process.platform });
   }
 
   if (method === 'GET' && pathname === '/api/state') {
@@ -388,6 +396,7 @@ async function handleApi(req, res, pathname, searchParams) {
     if (typeof body.accent === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.accent)) patch.accent = body.accent;
     if (typeof body.steamPath === 'string') patch.steamPath = body.steamPath.slice(0, 500);
     if (typeof body.defaultCategory === 'string') patch.defaultCategory = body.defaultCategory.slice(0, 40) || 'Other';
+    if (typeof body.jellyfinUrl === 'string') patch.jellyfinUrl = body.jellyfinUrl.slice(0, 500);
     return sendJson(res, 200, { settings: store.saveSettings(patch) });
   }
 
@@ -706,6 +715,10 @@ store.load();
 seedDemoIfNeeded();
 migrateWebModes();
 migrateBrowserApp();
+// v1.4.0: silently pick up a Jellyfin media server running on this machine
+jellyfin.autoSetup(store).then((tile) => {
+  if (tile) console.log('[myrog] Jellyfin server detected — added tile "' + tile.name + '"');
+}).catch(() => { /* never fatal */ });
 
 server.listen(PORT, HOST, () => {
   console.log('');

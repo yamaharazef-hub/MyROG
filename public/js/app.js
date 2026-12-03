@@ -1346,6 +1346,13 @@ function openSettings() {
         '</div></div>' +
       '<label class="field span2"><span>Steam folder (default for Steam import)</span>' +
         '<input name="steamPath" value="' + esc(s.steamPath || '') + '" placeholder="C:\\Program Files (x86)\\Steam"></label>' +
+      '<div class="field span2"><span>Jellyfin media server <span class="muted">(personal Netflix — see JELLYFIN.md)</span></span>' +
+        '<div class="row">' +
+          '<input name="jellyfinUrl" value="' + esc(s.jellyfinUrl || 'http://127.0.0.1:8096') + '" placeholder="http://127.0.0.1:8096" style="flex:1">' +
+          '<button class="btn" id="btnJfScan" type="button" title="Look for a Jellyfin server at this address and add it as a tile">📺 Find</button>' +
+        '</div>' +
+        '<div id="jfScanResult" class="muted" style="font-size:12px;margin-top:4px"></div>' +
+      '</div>' +
       '<label class="field"><span>Default category for new games</span>' +
         '<input name="defaultCategory" value="' + esc(s.defaultCategory || 'Other') + '" maxlength="40"></label>' +
       '<div class="field"><span>Library data folder</span>' +
@@ -1387,12 +1394,38 @@ function openSettings() {
         deviceLabel: $('input[name=deviceLabel]', root).value,
         accent,
         steamPath: $('input[name=steamPath]', root).value,
-        defaultCategory: $('input[name=defaultCategory]', root).value
+        defaultCategory: $('input[name=defaultCategory]', root).value,
+        jellyfinUrl: $('input[name=jellyfinUrl]', root).value.trim()
       });
       m.close();
       toast('Settings saved', 'ok');
       await refresh(true);
     } catch (e) { toast(e.message, 'error'); }
+  });
+
+  // 📺 Find: probe for a Jellyfin server and add it as a library tile
+  $('#btnJfScan', root).addEventListener('click', async () => {
+    const btn = $('#btnJfScan', root);
+    const out = $('#jfScanResult', root);
+    const url = $('input[name=jellyfinUrl]', root).value.trim();
+    btn.disabled = true;
+    out.textContent = 'Looking for a Jellyfin server…';
+    try {
+      const r = await api.post('/api/scan/jellyfin', { url: url || undefined });
+      if (r && r.ok) {
+        const v = r.info && r.info.version ? ' v' + r.info.version : '';
+        out.textContent = r.added
+          ? '✔ Found Jellyfin' + v + ' — tile "' + (r.tile && r.tile.name) + '" added to your library.'
+          : '✔ Found Jellyfin' + v + ' — already in your library.';
+        await refresh(true);
+      } else {
+        out.textContent = '✘ ' + ((r && r.error) || 'No Jellyfin server found there.');
+      }
+    } catch (e) {
+      out.textContent = '✘ ' + e.message;
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   $('#btnRemoveDemo', root).addEventListener('click', async () => {

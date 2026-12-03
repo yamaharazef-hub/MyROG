@@ -62,6 +62,15 @@ Most streaming sites — **movy.sx** included — send `X-Frame-Options` / `Cont
 - **🌍 Browser-window playback** (new in v1.3.0): if the proxy *still* can't play a site, press **🌍 Browser window** in the player bar (or ✎ Edit → "▶ Play in a real browser window"). The launcher hands the URL to a real browser engine on your machine — **Firefox `--kiosk`** (fullscreen) or **Edge/Chrome `--app=`** (chromeless app window) — and playback runs in that browser exactly like normal browsing: real codecs, real DRM paths, real cookies. The tile gets a 🖥 badge, playtime is still tracked, and the browser choice (auto / firefox / edge / chrome / default) plus fullscreen-kiosk are saved per tile. Detection order for *auto*: Firefox → Edge → Chrome → your default browser; missing browsers are skipped automatically. A launcher page can't literally *contain* a native browser window (that would mean shipping an Electron/CEF shell), but this is the same engine, one click away.
 - `↗ External` remains as a last-resort fallback for anything the proxy can't handle.
 
+## Personal Netflix: Jellyfin integration
+
+Free streaming domains die, change and serve redirect ads. The durable answer for movies/TV on the Ally is **your own library** streamed by [Jellyfin](https://jellyfin.org) (free, open-source). MyROG v1.4.0 integrates it:
+
+- The launcher probes `http://127.0.0.1:8096` on every startup — if a Jellyfin server answers, a **"Jellyfin — Movies & TV"** tile is added automatically (once per address; deleting it sticks).
+- **⚙ Settings → Jellyfin media server → 📺 Find** scans manually (custom port or another PC on your network, e.g. `http://192.168.1.20:8096`).
+- The tile plays inside the launcher; if a server ever blocks iframe embedding the probe detects it and the tile switches to 🌍 browser-window playback automatically.
+- Full step-by-step install guide for the Ally: **[JELLYFIN.md](JELLYFIN.md)**.
+
 > Note: this relays traffic through the launcher process on your own machine. It's meant for personal use with sites you're entitled to access; respect each site's terms of service and your local laws.
 
 ## Controller support (ROG Ally)
@@ -85,6 +94,7 @@ Keyboard also works: arrows move, `Enter` play, `/` search, `N` new game, `E` ed
 
 - 🎮 Console-style dark UI with accent theming (ROG red default, changeable in Settings)
 - 🌐 Embedded browser for web-app tiles (streaming sites, cloud games) with a built-in **rewriting proxy player** — plays sites that block iframe embedding (X-Frame-Options / CSP) right inside the launcher — plus **🌍 one-click real-browser playback** (Firefox kiosk / Edge-Chrome app window) and external-open fallback
+- 📺 **Jellyfin integration** — auto-detects a Jellyfin media server on your machine and adds your personal movie/TV library as a tile (see [JELLYFIN.md](JELLYFIN.md))
 - 🖥️ **Rainmeter skin** included (`rainmeter/`) — desktop widget showing what's running, last-played games and library stats, with one-click game launch
 - 🕒 Library grid + "Recently played" strip, search, category filters, 5 sort modes
 - ⏱ Playtime & launch tracking (accumulated per game, persisted)
@@ -127,6 +137,7 @@ POST   /api/web/probe             { url } → { reachable, status, frameBlocked 
 GET    /webview/:id/…             proxy player for a web tile — relays the site, strips framing headers, rewrites URLs (see below)
 GET    /api/webview/debug         proxy diagnostics — cache/jar stats + recent proxy events (url, status, ms, errors)
 GET    /api/browsers              browsers detected on this machine (firefox/edge/chrome paths + default availability)
+POST   /api/scan/jellyfin         { url? } → probe for a Jellyfin media server; adds a "Media" tile when found
 PATCH  /api/settings              { deviceLabel, accent, steamPath, defaultCategory }
 DELETE /api/library               reset library
 GET    /api/drives                available drive letters
