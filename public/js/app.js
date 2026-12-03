@@ -244,7 +244,7 @@ function tileHtml(g) {
         '<div class="tile-title" title="' + esc(g.name) + '">' + esc(g.name) + '</div>' +
         '<div class="tile-meta">' +
           (g.source && g.source.type === 'web'
-            ? '<span class="tag cat-web" title="' + esc(webModeTitle(g)) + '">🌐 WEB' + (webModeOf(g) === 'external' ? ' ↗' : webModeOf(g) === 'proxy' ? ' ⚡' : '') + '</span>'
+            ? '<span class="tag cat-web" title="' + esc((g.browserApp ? 'Opens in a real browser window — ' : '') + webModeTitle(g)) + '">🌐 WEB' + (g.browserApp ? ' 🖥' : webModeOf(g) === 'external' ? ' ↗' : webModeOf(g) === 'proxy' ? ' ⚡' : '') + '</span>'
             : '') +
           '<span class="tag cat-' + slug(g.category) + '">' + esc(g.category) + '</span>' +
           (g.playSeconds ? '<span>⏱ ' + fmtPlaytime(g.playSeconds) + '</span>' : '') +
@@ -345,10 +345,40 @@ function moveSelection(delta) {
 
 /* ---------------- game actions ---------------- */
 
+// browsers available on this machine (GET /api/browsers) — null until known
+let browserInfo = null;
+let browserInfoAt = 0;
+async function getBrowsers(force) {
+  if (!force && browserInfo && Date.now() - browserInfoAt < 60000) return browserInfo;
+  try {
+    browserInfo = await api.get('/api/browsers');
+    browserInfoAt = Date.now();
+  } catch (_) {
+    browserInfo = browserInfo || { firefox: null, edge: null, chrome: null, defaultAvailable: true };
+  }
+  return browserInfo;
+}
+
 async function launchGame(id) {
   const g = getGame(id);
   if (!g) return;
   if (g.source && g.source.type === 'web') {
+    if (g.browserApp) {
+      // v1.3.0: play in a real browser window (Firefox kiosk / Edge-Chrome app)
+      try {
+        const r = await api.post('/api/games/' + id + '/launch');
+        toast(
+          r.browser && r.browser !== 'default'
+            ? 'Opening ' + g.name + ' in a ' + r.browser + ' window…'
+            : 'Opening ' + g.name + ' in your browser…',
+          'ok'
+        );
+        await refresh(true);
+      } catch (e) {
+        toast(e.message, 'error');
+      }
+      return;
+    }
     const mode = webModeOf(g);
     if (mode === 'external') {
       // open in the user's browser/tab instead of the embedded view
@@ -362,7 +392,16 @@ async function launchGame(id) {
   }
   try {
     const r = await api.post('/api/games/' + id + '/launch');
-    toast(r.already ? g.name + ' is already running' : 'Launching ' + g.name + '…', r.already ? 'warn' : 'ok');
+    if (r && r.browser && !r.already) {
+      toast(
+        r.browser !== 'default'
+          ? 'Opening ' + g.name + ' in a ' + r.browser + ' window…'
+          : 'Opening ' + g.name + ' in your browser…',
+        'ok'
+      );
+    } else {
+      toast(r && r.already ? g.name + ' is already running' : 'Launching ' + g.name + '…', r && r.already ? 'warn' : 'ok');
+    }
     await refresh(true);
   } catch (e) {
     toast(e.message, 'error');
@@ -396,6 +435,61 @@ async function deleteGame(id) {
 
 /* ---------------- embedded browser (web-app tiles) ---------------- */
 
+/**
+ * First-time picker shown when the user clicks "🌍 Browser window" on a tile
+ * that doesn't have browser-window playback configured yet. Resolves to a
+ * PATCH body { browserApp, browserChoice, browserKiosk }, or null on cancel.
+ */
+function openBrowserPick(g) {
+  return new Promise((resolve) => {
+    const bodyHtml =
+      '<div class="form-grid">' +
+        '<p class="muted" style="margin:0 0 12px">Opens <b>' + esc(g.name) + '</b> in a real browser window on this machine — playback runs in the browser engine itself, so players, codecs and cookies behave exactly like normal browsing. Your playtime is still tracked.</p>' +
+        '<label class="field"><span>Browser</span>' +
+          '<select name="browserChoice">' +
+            '<option value="auto">Auto (best available)</option>' +
+            '<option value="firefox">Firefox — fullscreen kiosk</option>' +
+            '<option value="edge">Microsoft Edge — app window</option>' +
+            '<option value="chrome">Google Chrome — app window</option>' +
+            '<option value="default">Default browser — normal tab</option>' +
+          '</select></label>' +
+        '<label class="check"><input type="checkbox" name="browserKiosk" checked> Fullscreen kiosk <span class="muted">(Edge/Chrome ignore this in app windows)</span></label>' +
+      '</div>';
+    const footer = document.createElement('div');
+    footer.className = 'foot-actions';
+    footer.innerHTML =
+      '<span class="spacer"></span>' +
+      '<button class="btn" id="bpCancel">Cancel</button>' +
+      '<button class="btn primary" id="bpOk">Open in browser window</button>';
+    const m = openModal({ title: 'Browser-window playback', body: bodyHtml, footer, width: 520 });
+    const root = m.root;
+    const sel = $('select[name=browserChoice]', root);
+    const kiosk = $('input[name=browserKiosk]', root);
+    const done = (v) => () => { m.close(); resolve(v); };
+    $('#bpCancel', root).addEventListener('click', done(null));
+    $('#bpOk', root).addEventListener('click', done({
+      browserApp: true,
+      browserChoice: sel.value,
+      browserKiosk: kiosk.checked
+    }));
+    const prevClose = m.close;
+    m.close = () => { prevClose(); resolve(null); };
+    // mark installed browsers
+    getBrowsers().then((b) => {
+      if (!b) return;
+      const mark = (v, ok) => {
+        const o = sel.querySelector('option[value=' + v + ']');
+        if (o && !ok) o.textContent = o.textContent.replace(' — ', ' (not installed — ');
+        if (o && !ok) o.textContent += ')';
+      };
+      mark('firefox', !!b.firefox);
+      mark('edge', !!b.edge);
+      mark('chrome', !!b.chrome);
+    });
+    setTimeout(() => sel.focus(), 30);
+  });
+}
+
 function openBrowserOverlay(g, mode) {
   const url = String((g.source && g.source.target) || '').trim();
   if (!url) { toast('This web app has no URL set', 'error'); return; }
@@ -410,6 +504,7 @@ function openBrowserOverlay(g, mode) {
     '<div class="browser-bar">' +
       '<span class="browser-title">🌐 ' + esc(g.name) + (proxying ? ' <span class="tag cat-web">⚡ proxy</span>' : '') + '</span>' +
       '<span class="browser-url muted">' + esc(shown) + '</span>' +
+      '<button class="btn br-external" id="brWin" title="Launch this page in a real browser window (Firefox fullscreen / Edge-Chrome app mode) — plays like the browser itself">🌍 Browser window</button>' +
       '<button class="btn" id="brReload" title="Reload">⟳</button>' +
       '<button class="btn br-external" id="brExt" title="Open in default browser">↗ External</button>' +
       '<button class="btn" id="brClose" title="Close (Esc)">✕ Close</button>' +
@@ -418,9 +513,9 @@ function openBrowserOverlay(g, mode) {
       '<iframe id="brFrame" src="' + esc(frameSrc) + '" allow="autoplay; fullscreen; encrypted-media; picture-in-picture; clipboard-read" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals"></iframe>' +
       '<div class="embed-hint" id="brHint" hidden>' +
         (proxying
-          ? 'The proxy could not load this site (or it is down). Try <b>↗ External</b>, or in ✎ Edit switch the view mode. Page opens but a video won\'t play? ✎ Edit → make sure <b>"Route all media through launcher"</b> is ticked.<br>'
-          : 'Stuck on <b>"refused to connect"</b> or a blank page? This site almost certainly blocks iframe embedding — try the <b>⚡ proxy mode</b> in ✎ Edit.<br>') +
-        '<button class="btn br-external" id="brHintExt">↗ Open in browser instead</button>' +
+          ? 'The proxy could not load this site (or it is down). Try <b>🌍 Browser window</b> for real-browser playback, or <b>↗ External</b>. Page opens but a video won\'t play? ✎ Edit → make sure <b>"Route all media through launcher"</b> is ticked.<br>'
+          : 'Stuck on <b>"refused to connect"</b> or a blank page? This site almost certainly blocks iframe embedding — try <b>🌍 Browser window</b> or the <b>⚡ proxy mode</b> in ✎ Edit.<br>') +
+        '<button class="btn br-external" id="brHintWin">🌍 Open in browser window</button>' +
       '</div>' +
     '</div>';
   document.body.appendChild(back);
@@ -473,10 +568,43 @@ function openBrowserOverlay(g, mode) {
     armHint();
   });
   $('#brExt', back).addEventListener('click', () => window.open(url, '_blank', 'noopener'));
-  $('#brHintExt', back).addEventListener('click', () => {
-    window.open(url, '_blank', 'noopener');
-    m.close();
-  });
+
+  // 🌍 Browser window: hand the page to a real browser engine (spawned by the
+  // launcher, tracked in the playtime stats). Uses the tile's saved preference
+  // when there is one; otherwise asks the tile editor's picker on first use.
+  const winHandler = async () => {
+    if (!g.browserApp) {
+      let pick = null;
+      try { pick = await openBrowserPick(g); } catch (_) { pick = null; }
+      if (!pick) return;
+      try {
+        await api.patch('/api/games/' + g.id, pick);
+        g.browserApp = true;
+        g.browserChoice = pick.browserChoice;
+        g.browserKiosk = pick.browserKiosk;
+        toast('Saved — future clicks open ' + g.name + ' in a browser window', 'ok');
+      } catch (e) {
+        toast(e.message, 'error');
+        return;
+      }
+    }
+    try {
+      const r = await api.post('/api/games/' + g.id + '/launch');
+      toast(
+        r && r.browser && r.browser !== 'default'
+          ? 'Opened in ' + r.browser + ' window'
+          : 'Opened in your browser',
+        'ok'
+      );
+      await refresh(true);
+      m.close();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  };
+  $('#brWin', back).addEventListener('click', winHandler);
+  const hintWin = $('#brHintWin', back);
+  if (hintWin) hintWin.addEventListener('click', winHandler);
 
   // Escape watchdog: a page can still break out of the player through
   // navigations the in-page shim cannot intercept (window.location = …,
@@ -629,6 +757,24 @@ function openGameForm(game, presetType) {
           '<input type="checkbox" name="webProxyAll">' +
           '<span>Route all media through the launcher <span class="muted">(recommended for streaming sites — fixes players/videos that refuse to play or hang loading; uses more bandwidth)</span></span>' +
         '</label>' +
+        '<label class="check" style="margin-top:9px">' +
+          '<input type="checkbox" name="browserApp">' +
+          '<span>▶ Play in a real browser window <span class="muted">(most reliable for streaming — launches Firefox fullscreen / Edge-Chrome app mode on this machine; playtime still tracked)</span></span>' +
+        '</label>' +
+        '<div class="row" id="browserOpts" hidden style="margin-top:9px">' +
+          '<label class="field" style="flex:1;margin-bottom:0"><span>Browser</span>' +
+            '<select name="browserChoice">' +
+              '<option value="auto">Auto (Firefox → Edge → Chrome → default)</option>' +
+              '<option value="firefox">Firefox</option>' +
+              '<option value="edge">Microsoft Edge</option>' +
+              '<option value="chrome">Google Chrome</option>' +
+              '<option value="default">Default browser (normal tab)</option>' +
+            '</select></label>' +
+          '<label class="check" style="align-self:flex-end;padding-bottom:6px">' +
+            '<input type="checkbox" name="browserKiosk" checked>' +
+            ' Fullscreen kiosk' +
+          '</label>' +
+        '</div>' +
       '</div>' +
       '<label class="field"><span>Launch arguments</span>' +
         '<input name="args" value="' + esc(src.args) + '" placeholder="-windowed -skip-intro"></label>' +
@@ -702,6 +848,30 @@ function openGameForm(game, presetType) {
   const allCb = $('input[name=webProxyAll]', root);
   let allTouched = false;
   allCb.addEventListener('change', () => { allTouched = true; });
+
+  // v1.3.0: browser-window playback options
+  const browserAppCb = $('input[name=browserApp]', root);
+  const browserOptsRow = $('#browserOpts', root);
+  const browserChoiceSel = $('select[name=browserChoice]', root);
+  const browserKioskCb = $('input[name=browserKiosk]', root);
+  browserAppCb.checked = !!g.browserApp;
+  browserChoiceSel.value = g.browserChoice || 'auto';
+  browserKioskCb.checked = g.browserKiosk !== false;
+  const syncBrowserOpts = () => { browserOptsRow.hidden = !browserAppCb.checked; };
+  browserAppCb.addEventListener('change', syncBrowserOpts);
+  syncBrowserOpts();
+  // mark which browsers are actually installed on this machine
+  getBrowsers().then((b) => {
+    if (!b) return;
+    const mark = (v, ok) => {
+      const o = browserChoiceSel.querySelector('option[value=' + v + ']');
+      if (o) o.textContent = o.textContent + (ok ? ' ✓' : ' — not found');
+    };
+    mark('firefox', !!b.firefox);
+    mark('edge', !!b.edge);
+    mark('chrome', !!b.chrome);
+    mark('default', !!b.defaultAvailable);
+  });
   webModeSel.addEventListener('change', () => {
     if (webModeSel.value === 'proxy' && !allTouched && !allCb.checked) allCb.checked = true;
   });
@@ -795,6 +965,9 @@ function openGameForm(game, presetType) {
       webMode: webModeSel.value,
       webProxyAll: $('input[name=webProxyAll]', root).checked,
       openExternal: webModeSel.value === 'external',
+      browserApp: browserAppCb.checked,
+      browserChoice: browserChoiceSel.value,
+      browserKiosk: browserKioskCb.checked,
       source: {
         type: typeSel.value,
         target: targetInput.value.trim(),
@@ -1369,6 +1542,8 @@ window.AppApi = {
   state,
   getGame,
   launchGame,
+  getBrowsers,
+  openBrowserPick,
   openGameForm,
   toggleFav,
   deleteGame,

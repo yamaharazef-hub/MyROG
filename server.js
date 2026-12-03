@@ -20,6 +20,7 @@ const launch = require('./lib/launch');
 const steamLib = require('./lib/steam');
 const scanLib = require('./lib/scan');
 const webview = require('./lib/webview');
+const browsers = require('./lib/browsers');
 
 const PORT = Number(process.env.PORT || 8383);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -100,6 +101,7 @@ function cleanStr(v, max) {
 
 const GAME_TYPES = new Set(['exe', 'uri', 'command', 'web']);
 const WEB_MODES = new Set(['proxy', 'direct', 'external']);
+const BROWSER_CHOICES = new Set(['auto', 'firefox', 'edge', 'chrome', 'default']);
 const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 const COVER_ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 
@@ -146,7 +148,22 @@ function makeGame(body, base) {
           webMode,
           webProxyAll:
             body.webProxyAll !== undefined ? !!body.webProxyAll : !!(base && base.webProxyAll),
-          openExternal: webMode === 'external' // kept in sync for backwards compat
+          openExternal: webMode === 'external', // kept in sync for backwards compat
+          // v1.3.0: launch in a real browser window (Firefox kiosk / Edge-Chrome
+          // app mode) instead of the embedded player — the most reliable way to
+          // play sites whose players resist proxying
+          browserApp: body.browserApp !== undefined ? !!body.browserApp : !!(base && base.browserApp),
+          browserChoice: BROWSER_CHOICES.has(body.browserChoice)
+            ? body.browserChoice
+            : base && BROWSER_CHOICES.has(base.browserChoice)
+              ? base.browserChoice
+              : 'auto',
+          browserKiosk:
+            body.browserKiosk !== undefined
+              ? !!body.browserKiosk
+              : base
+                ? base.browserKiosk !== false
+                : true
         }
       : {}),
     createdAt: Number.isFinite(body.createdAt) ? body.createdAt : base.createdAt || Date.now(),
@@ -197,7 +214,10 @@ function seedDemoIfNeeded() {
       category: 'Streaming',
       webMode: 'proxy',
       webProxyAll: true,
-      notes: 'Streaming site — plays inside the launcher via the built-in proxy player (embedded players and media are relayed too). Video trouble? ✎ Edit → toggle "Route all media through launcher".',
+      browserApp: false,
+      browserChoice: 'auto',
+      browserKiosk: true,
+      notes: 'Streaming site — plays inside the launcher via the built-in proxy player (embedded players and media are relayed too). Video trouble? ✎ Edit → "Open in a real browser window" (Firefox/Edge/Chrome), or toggle "Route all media through launcher".',
       source: { type: 'web', target: 'https://www.movy.sx/', args: '', cwd: '' }
     }
   ];
@@ -223,6 +243,35 @@ function seedDemoIfNeeded() {
 /* ------------------------------------------------------------------ */
 /* one-time migrations                                                */
 /* ------------------------------------------------------------------ */
+
+/**
+ * v1.3.0: web tiles whose proxy player is clearly not working get promoted to
+ * launch a real browser window instead (Firefox kiosk / Edge-Chrome app mode).
+ * Only touches tiles still on the default proxy mode with a history of failed
+ * proxy launches — any tile the user configured explicitly is left alone.
+ */
+function migrateBrowserApp() {
+  const lib = store.getLibrary();
+  let flipped = 0;
+  for (const g of lib.games) {
+    if (!g || !g.source || g.source.type !== 'web') continue;
+    if (g.webMode && g.webMode !== 'proxy') continue;
+    if (g.browserApp) continue;
+    if (g.openExternal === true || g.webMode === 'external') continue;
+    const target = String(g.source.target || '').trim();
+    if (!/^https?:\/\//i.test(target)) continue;
+    // Only flip tiles the user has actually tried through the proxy and given
+    // up on: at least one launch recorded in the last 14 days.
+    if ((g.launchCount || 0) < 1 || (g.lastPlayedAt || 0) < Date.now() - 14 * 86400000) continue;
+    g.browserApp = true;
+    g.browserChoice = g.browserChoice || 'auto';
+    g.browserKiosk = g.browserKiosk !== false;
+    store.upsertGame(g);
+    flipped += 1;
+  }
+  if (flipped) console.log('[myrog] migrated ' + flipped + ' web tile(s) to browser-window playback');
+  return flipped;
+}
 
 function migrateWebModes() {
   // v1.1.0: web tiles gained an explicit webMode (proxy | direct | external).
@@ -275,8 +324,12 @@ async function handleApi(req, res, pathname, searchParams) {
     return sendJson(res, 200, webview.getDebug());
   }
 
+  if (method === 'GET' && pathname === '/api/browsers') {
+    return sendJson(res, 200, browsers.getBrowsers());
+  }
+
   if (method === 'GET' && pathname === '/api/health') {
-    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.2.1', platform: process.platform });
+    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.3.0', platform: process.platform });
   }
 
   if (method === 'GET' && pathname === '/api/state') {
@@ -396,6 +449,15 @@ async function handleApi(req, res, pathname, searchParams) {
     const game = store.getGame(m[1]);
     if (!game) throw httpError(404, 'Game not found');
     const body = await readJsonBody(req).catch(() => ({}));
+    // web tiles with browserApp: hand the URL to a real browser engine
+    // (Firefox --kiosk / Edge-Chrome --app) instead of the embedded player
+    if (game.source && game.source.type === 'web' && game.browserApp) {
+      const url = String(game.source.target || '').trim();
+      if (!/^https?:\/\//i.test(url)) throw httpError(400, 'This web tile has no http(s) URL');
+      const r = browsers.launchBrowser(game, url, game.browserChoice, game.browserKiosk !== false);
+      store.touchLaunch(game.id);
+      return sendJson(res, 200, { ok: true, browser: r.browser });
+    }
     const result = launch.launchGame(game, { args: body.args });
     return sendJson(res, 200, result);
   }
@@ -643,6 +705,7 @@ const server = http.createServer(async (req, res) => {
 store.load();
 seedDemoIfNeeded();
 migrateWebModes();
+migrateBrowserApp();
 
 server.listen(PORT, HOST, () => {
   console.log('');

@@ -39,7 +39,7 @@ start msedge --app=http://localhost:8383
 | **Epic / GOG / Ubisoft / any launcher** | Add Game → type `uri` → e.g. `com.epicgames.launcher://apps/<appId>?action=launch&silent=true`, `uplay://launch/<id>/0`, `goggalaxy://…`. (Or point an `exe` tile at the game's own `.exe` if the store allows offline launch.) |
 | **Any `.exe`, mod, portable build** | Add Game → type `exe` → paste a path, or use **Find…** to scan a folder for executables/shortcuts and bulk-import. `.lnk` shortcuts and `.bat` launchers are supported too. |
 | **Emulators** | Add Game → type `command` → e.g. `"C:\Emulators\RetroArch\retroarch.exe" -L "cores\mgba_libretro.dll" "D:\ROMs\Pokémon.gba"`. Folder-scan your ROM/library directories and import each entry as its own tile. |
-| **Streaming sites / web apps** | 🌐 **Web** button → paste a URL. Tiles open **inside the launcher** in a built-in browser overlay (Esc/B closes). Sites that block iframe embedding (most streaming sites — movy.sx included) show **"refused to connect"**; use the form's **Test embeddability** button to check, and tick **Open externally** to launch it in your default browser instead. |
+| **Streaming sites / web apps** | 🌐 **Web** button → paste a URL. Tiles open **inside the launcher** in a built-in browser overlay (Esc/B closes), with a **⚡ proxy player** that relays sites which block iframe embedding (movy.sx included). If a video *still* won't play, use **🌍 Browser window** (player bar or ✎ Edit) to launch it in a real Firefox/Edge/Chrome window — playback runs in the actual browser engine, and playtime is still tracked. |
 | **Websites / cloud games (external)** | Add Game → type `uri` → any `https://…` link opens in your default browser. |
 
 Every tile supports: cover image (URL or **upload**), launch arguments, working directory, category tags, favorites, notes, playtime tracking and live **RUNNING** state.
@@ -59,6 +59,7 @@ Most streaming sites — **movy.sx** included — send `X-Frame-Options` / `Cont
 - Aborted upstream requests when you close/reload the player, and a **debug feed** at `GET /api/webview/debug` (cache/jar stats + the last 40 proxy events with timings and errors) — useful when a site misbehaves.
 - Media and byte-range requests stream through untouched (seeking works); responses over 24 MiB are passed through without rewriting.
 - If a video stream *still* refuses to play, open the tile's ✎ Edit and tick **"Route all media through launcher"** (`webProxyAll`) — this forces *every* request, including cross-origin stream hosts and playlist segments, through the proxy at the cost of extra bandwidth. **It is on by default for the MOVY tile**, since streaming sites routinely block requests that come from the launcher origin. Picking `⚡ proxy` in the form auto-ticks it.
+- **🌍 Browser-window playback** (new in v1.3.0): if the proxy *still* can't play a site, press **🌍 Browser window** in the player bar (or ✎ Edit → "▶ Play in a real browser window"). The launcher hands the URL to a real browser engine on your machine — **Firefox `--kiosk`** (fullscreen) or **Edge/Chrome `--app=`** (chromeless app window) — and playback runs in that browser exactly like normal browsing: real codecs, real DRM paths, real cookies. The tile gets a 🖥 badge, playtime is still tracked, and the browser choice (auto / firefox / edge / chrome / default) plus fullscreen-kiosk are saved per tile. Detection order for *auto*: Firefox → Edge → Chrome → your default browser; missing browsers are skipped automatically. A launcher page can't literally *contain* a native browser window (that would mean shipping an Electron/CEF shell), but this is the same engine, one click away.
 - `↗ External` remains as a last-resort fallback for anything the proxy can't handle.
 
 > Note: this relays traffic through the launcher process on your own machine. It's meant for personal use with sites you're entitled to access; respect each site's terms of service and your local laws.
@@ -83,7 +84,7 @@ Keyboard also works: arrows move, `Enter` play, `/` search, `N` new game, `E` ed
 ## Features
 
 - 🎮 Console-style dark UI with accent theming (ROG red default, changeable in Settings)
-- 🌐 Embedded browser for web-app tiles (streaming sites, cloud games) with a built-in **rewriting proxy player** — plays sites that block iframe embedding (X-Frame-Options / CSP) right inside the launcher — plus external-open fallback
+- 🌐 Embedded browser for web-app tiles (streaming sites, cloud games) with a built-in **rewriting proxy player** — plays sites that block iframe embedding (X-Frame-Options / CSP) right inside the launcher — plus **🌍 one-click real-browser playback** (Firefox kiosk / Edge-Chrome app window) and external-open fallback
 - 🖥️ **Rainmeter skin** included (`rainmeter/`) — desktop widget showing what's running, last-played games and library stats, with one-click game launch
 - 🕒 Library grid + "Recently played" strip, search, category filters, 5 sort modes
 - ⏱ Playtime & launch tracking (accumulated per game, persisted)
@@ -125,6 +126,7 @@ POST   /api/covers/:id            { dataUrl } → upload cover image
 POST   /api/web/probe             { url } → { reachable, status, frameBlocked } — checks X-Frame-Options/CSP before you add a web tile
 GET    /webview/:id/…             proxy player for a web tile — relays the site, strips framing headers, rewrites URLs (see below)
 GET    /api/webview/debug         proxy diagnostics — cache/jar stats + recent proxy events (url, status, ms, errors)
+GET    /api/browsers              browsers detected on this machine (firefox/edge/chrome paths + default availability)
 PATCH  /api/settings              { deviceLabel, accent, steamPath, defaultCategory }
 DELETE /api/library               reset library
 GET    /api/drives                available drive letters
@@ -133,7 +135,7 @@ GET    /api/widget                plain-text feed (KEY value per line) for Rainm
 
 `source.type` is one of: `exe` (file path incl. `.lnk`/`.bat`), `web` (http(s) URL, opens in the embedded browser), `uri` (`steam://`, `com.epicgames.launcher://`, `https://`, …), `command` (raw shell command line).
 
-Web tiles also carry `webMode` (`proxy` | `direct` | `external`; the legacy `openExternal:true` maps to `external`) and `webProxyAll` (route every media request through the launcher's proxy — the fix for streams that refuse to play).
+Web tiles also carry `webMode` (`proxy` | `direct` | `external`; the legacy `openExternal:true` maps to `external`), `webProxyAll` (route every media request through the launcher's proxy — the fix for streams that refuse to play) and, since v1.3.0, `browserApp` / `browserChoice` (`auto|firefox|edge|chrome|default`) / `browserKiosk` — with `browserApp:true`, `POST /api/games/:id/launch` spawns a real browser window (Firefox `--kiosk` / Edge-Chrome `--app`) instead of the embedded player and returns `{ ok, browser }`.
 
 ## Rainmeter integration
 
