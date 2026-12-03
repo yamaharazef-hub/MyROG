@@ -39,7 +39,7 @@ start msedge --app=http://localhost:8383
 | **Epic / GOG / Ubisoft / any launcher** | Add Game → type `uri` → e.g. `com.epicgames.launcher://apps/<appId>?action=launch&silent=true`, `uplay://launch/<id>/0`, `goggalaxy://…`. (Or point an `exe` tile at the game's own `.exe` if the store allows offline launch.) |
 | **Any `.exe`, mod, portable build** | Add Game → type `exe` → paste a path, or use **Find…** to scan a folder for executables/shortcuts and bulk-import. `.lnk` shortcuts and `.bat` launchers are supported too. |
 | **Emulators** | Add Game → type `command` → e.g. `"C:\Emulators\RetroArch\retroarch.exe" -L "cores\mgba_libretro.dll" "D:\ROMs\Pokémon.gba"`. Folder-scan your ROM/library directories and import each entry as its own tile. |
-| **Streaming sites / web apps** | 🌐 **Web** button (or Add Game → type `web`) → e.g. `https://www.movy.sx/` opens **inside the launcher** in a built-in browser overlay (Esc/B closes it). If a site blocks embedding, the overlay offers one-click **↗ External** to open it in your browser. |
+| **Streaming sites / web apps** | 🌐 **Web** button → paste a URL. Tiles open **inside the launcher** in a built-in browser overlay (Esc/B closes). Sites that block iframe embedding (most streaming sites — movy.sx included) show **"refused to connect"**; use the form's **Test embeddability** button to check, and tick **Open externally** to launch it in your default browser instead. |
 | **Websites / cloud games (external)** | Add Game → type `uri` → any `https://…` link opens in your default browser. |
 
 Every tile supports: cover image (URL or **upload**), launch arguments, working directory, category tags, favorites, notes, playtime tracking and live **RUNNING** state.
@@ -103,6 +103,7 @@ POST   /api/games/:id/touch       record a play without spawning a process (web 
 POST   /api/scan/steam            { path } → parsed Steam library
 POST   /api/scan/folder           { path, exts, max } → .exe/.lnk list
 POST   /api/covers/:id            { dataUrl } → upload cover image
+POST   /api/web/probe             { url } → { reachable, status, frameBlocked } — checks X-Frame-Options/CSP before you add a web tile
 PATCH  /api/settings              { deviceLabel, accent, steamPath, defaultCategory }
 DELETE /api/library               reset library
 GET    /api/drives                available drive letters

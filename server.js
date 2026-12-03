@@ -128,6 +128,7 @@ function makeGame(body, base) {
     },
     coverUrl: cleanStr(body.coverUrl !== undefined ? body.coverUrl : base.coverUrl, 500).trim(),
     coverFile: cleanStr(body.coverFile !== undefined ? body.coverFile : base.coverFile, 200).trim(),
+    openExternal: body.openExternal !== undefined ? !!body.openExternal : !!(base && base.openExternal),
     createdAt: Number.isFinite(body.createdAt) ? body.createdAt : base.createdAt || Date.now(),
     lastPlayedAt: Number.isFinite(body.lastPlayedAt) ? body.lastPlayedAt : base.lastPlayedAt || 0,
     playSeconds: Number.isFinite(body.playSeconds) ? Math.max(0, body.playSeconds) : base.playSeconds || 0,
@@ -174,7 +175,8 @@ function seedDemoIfNeeded() {
     {
       name: 'MOVY — Movies & TV',
       category: 'Streaming',
-      notes: 'Streaming site — opens in the embedded browser. Esc or B closes it.',
+      openExternal: true,
+      notes: 'Streaming site. movy.sx blocks iframe embedding, so this tile opens in your default browser. Open ✎ Edit → untick "Open externally" to retry the embedded view.',
       source: { type: 'web', target: 'https://www.movy.sx/', args: '', cwd: '' }
     }
   ];
@@ -206,7 +208,7 @@ async function handleApi(req, res, pathname, searchParams) {
 
   /* --- health / state --- */
   if (method === 'GET' && pathname === '/api/health') {
-    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.0.0', platform: process.platform });
+    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.0.1', platform: process.platform });
   }
 
   if (method === 'GET' && pathname === '/api/state') {
@@ -392,6 +394,50 @@ async function handleApi(req, res, pathname, searchParams) {
     store.upsertGame(game);
     if (old && old !== fileName) store.deleteCoverFile(old);
     return sendJson(res, 200, { coverFile: fileName, url: '/covers/' + fileName });
+  }
+
+  /* --- web-app embeddability probe: checks X-Frame-Options / CSP --- */
+  if (method === 'POST' && pathname === '/api/web/probe') {
+    const body = await readJsonBody(req);
+    const url = cleanStr(body.url, 500).trim();
+    if (!/^https?:\/\//i.test(url)) throw httpError(400, 'Probe needs an http:// or https:// URL');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const fres = await fetch(url, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: ctrl.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+          'Accept': 'text/html,application/xhtml+xml'
+        }
+      });
+      if (fres.body) fres.body.cancel().catch(() => {}); // headers are all we need
+      const xfo = (fres.headers.get('x-frame-options') || '').trim();
+      const csp = (fres.headers.get('content-security-policy') || '').trim();
+      let frameBlocked = false;
+      if (/deny|sameorigin/i.test(xfo)) frameBlocked = true; // cross-origin embedding always blocked
+      if (/frame-ancestors/i.test(csp) && !/frame-ancestors[^;]*\*/i.test(csp)) frameBlocked = true;
+      return sendJson(res, 200, {
+        reachable: true,
+        status: fres.status,
+        finalUrl: fres.url,
+        frameBlocked,
+        xfo: xfo || null,
+        cspSnippet: csp ? csp.slice(0, 140) : null
+      });
+    } catch (err) {
+      const detail = err && err.cause && err.cause.code ? err.cause.code : '';
+      return sendJson(res, 200, {
+        reachable: false,
+        error: err && err.name === 'AbortError'
+          ? 'timed out after 8s'
+          : ((err && err.message) || 'unreachable') + (detail ? ' (' + detail + ')' : '')
+      });
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /* --- drive / path helpers --- */
