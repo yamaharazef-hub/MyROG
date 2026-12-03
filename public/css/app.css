@@ -732,6 +732,9 @@ body {
   box-shadow: var(--shadow);
 }
 .tag.cat-web { color: #7dd3fc; border-color: rgba(125, 211, 252, 0.45); }
+.btn.br-external { border-color: var(--accent); background: var(--accent-soft); }
+.btn.br-external:hover { filter: brightness(1.2); }
+.embed-hint .btn { margin-top: 9px; }
 
 /* ---------------- responsive ---------------- */
 

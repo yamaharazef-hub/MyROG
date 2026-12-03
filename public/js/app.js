@@ -231,7 +231,9 @@ function tileHtml(g) {
       '<div class="tile-info">' +
         '<div class="tile-title" title="' + esc(g.name) + '">' + esc(g.name) + '</div>' +
         '<div class="tile-meta">' +
-          (g.source && g.source.type === 'web' ? '<span class="tag cat-web">🌐 WEB</span>' : '') +
+          (g.source && g.source.type === 'web'
+            ? '<span class="tag cat-web" title="' + (g.openExternal ? 'Opens in external browser' : 'Opens in embedded browser') + '">🌐 WEB' + (g.openExternal ? ' ↗' : '') + '</span>'
+            : '') +
           '<span class="tag cat-' + slug(g.category) + '">' + esc(g.category) + '</span>' +
           (g.playSeconds ? '<span>⏱ ' + fmtPlaytime(g.playSeconds) + '</span>' : '') +
           (g.lastPlayedAt ? '<span>· ' + timeAgo(g.lastPlayedAt) + '</span>' : '') +
@@ -335,6 +337,13 @@ async function launchGame(id) {
   const g = getGame(id);
   if (!g) return;
   if (g.source && g.source.type === 'web') {
+    if (g.openExternal) {
+      // open in the user's browser/tab instead of the embedded view
+      window.open(g.source.target, '_blank', 'noopener');
+      toast('Opening ' + g.name + '…', 'ok');
+      api.post('/api/games/' + id + '/touch').then(() => refresh(true)).catch(() => {});
+      return;
+    }
     openBrowserOverlay(g);
     return;
   }
@@ -385,12 +394,15 @@ function openBrowserOverlay(g) {
       '<span class="browser-title">🌐 ' + esc(g.name) + '</span>' +
       '<span class="browser-url muted">' + esc(url) + '</span>' +
       '<button class="btn" id="brReload" title="Reload">⟳</button>' +
-      '<button class="btn" id="brExt" title="Open in default browser">↗ External</button>' +
+      '<button class="btn br-external" id="brExt" title="Open in default browser">↗ External</button>' +
       '<button class="btn" id="brClose" title="Close (Esc)">✕ Close</button>' +
     '</div>' +
     '<div class="browser-wrap">' +
       '<iframe id="brFrame" src="' + esc(url) + '" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="no-referrer"></iframe>' +
-      '<div class="embed-hint" id="brHint" hidden>Site is taking a while — some sites block embedding. Use <b>↗ External</b> to open it in your browser instead.</div>' +
+      '<div class="embed-hint" id="brHint" hidden>' +
+        'Stuck on <b>"refused to connect"</b> or a blank page? This site almost certainly blocks iframe embedding.<br>' +
+        '<button class="btn br-external" id="brHintExt">↗ Open in browser instead</button>' +
+      '</div>' +
     '</div>';
   document.body.appendChild(back);
 
@@ -412,7 +424,7 @@ function openBrowserOverlay(g) {
     loaded = false;
     hint.hidden = true;
     clearTimeout(hintTimer);
-    hintTimer = setTimeout(() => { if (!loaded) hint.hidden = false; }, 9000);
+    hintTimer = setTimeout(() => { if (!loaded) hint.hidden = false; }, 4000);
   };
   frame.addEventListener('load', () => { loaded = true; hint.hidden = true; });
   armHint();
@@ -420,6 +432,10 @@ function openBrowserOverlay(g) {
   $('#brClose', back).addEventListener('click', m.close);
   $('#brReload', back).addEventListener('click', () => { frame.src = url; armHint(); });
   $('#brExt', back).addEventListener('click', () => window.open(url, '_blank', 'noopener'));
+  $('#brHintExt', back).addEventListener('click', () => {
+    window.open(url, '_blank', 'noopener');
+    m.close();
+  });
 
   // record the play even though no process is spawned
   api.post('/api/games/' + g.id + '/touch').then(() => refresh(true)).catch(() => {});
@@ -496,6 +512,7 @@ function openGameForm(game, presetType) {
     notes: '',
     coverUrl: '',
     coverFile: '',
+    openExternal: false,
     source: { type: GAME_TYPES.has(presetType) ? presetType : 'exe', target: '', args: '', cwd: '' }
   };
   const src = g.source || { type: 'exe', target: '', args: '', cwd: '' };
@@ -522,6 +539,16 @@ function openGameForm(game, presetType) {
           '<input name="target" value="' + esc(src.target) + '">' +
           '<button class="btn" id="btnFind" type="button" title="Scan a folder for executables">Find…</button>' +
         '</div></div>' +
+      '<div class="field span2" id="webOpts" hidden>' +
+        '<div class="row" style="align-items:center">' +
+          '<button class="btn" id="btnProbe" type="button" title="Ask the launcher server to check whether this site allows iframe embedding (X-Frame-Options / CSP)">Test embeddability</button>' +
+          '<span id="probeResult" class="muted" style="font-size:12px;flex:1"></span>' +
+        '</div>' +
+        '<label class="check" style="margin-top:9px">' +
+          '<input type="checkbox" name="openExternal"' + (g.openExternal ? ' checked' : '') + '>' +
+          '<span>Open in external browser instead of the embedded view <span class="muted">(fixes "refused to connect" on sites that block embedding)</span></span>' +
+        '</label>' +
+      '</div>' +
       '<label class="field"><span>Launch arguments</span>' +
         '<input name="args" value="' + esc(src.args) + '" placeholder="-windowed -skip-intro"></label>' +
       '<label class="field"><span>Working directory</span>' +
@@ -559,11 +586,13 @@ function openGameForm(game, presetType) {
   const targetInput = $('input[name=target]', root);
   const targetLabel = $('#targetLabel', root);
   const btnFind = $('#btnFind', root);
+  const webOpts = $('#webOpts', root);
   const urlInput = $('input[name=coverUrl]', root);
   const preview = $('#coverPreview', root);
 
   function applyType() {
     const t = typeSel.value;
+    webOpts.hidden = t !== 'web';
     if (t === 'exe') {
       targetLabel.textContent = 'Executable / shortcut path';
       targetInput.placeholder = 'C:\\Games\\MyGame\\game.exe';
@@ -584,6 +613,30 @@ function openGameForm(game, presetType) {
   }
   typeSel.addEventListener('change', applyType);
   applyType();
+
+  $('#btnProbe', root).addEventListener('click', async () => {
+    const res = $('#probeResult', root);
+    const btn = $('#btnProbe', root);
+    const url = targetInput.value.trim();
+    if (!/^https?:\/\//i.test(url)) { res.textContent = 'Enter an http(s):// URL first'; return; }
+    res.textContent = 'Testing…';
+    btn.disabled = true;
+    try {
+      const r = await api.post('/api/web/probe', { url });
+      if (!r.reachable) {
+        res.innerHTML = '❌ Launcher could not reach the site (' + esc(r.error || 'unknown') + ') — it may still work in your browser.';
+      } else if (r.frameBlocked) {
+        res.innerHTML = '⛔ Blocks embedding (HTTP ' + r.status + (r.xfo ? ' · ' + esc(r.xfo) : '') + ') — external mode enabled';
+        $('input[name=openExternal]', root).checked = true;
+      } else {
+        res.innerHTML = '✅ Allows embedding (HTTP ' + r.status + ')';
+      }
+    } catch (err) {
+      res.textContent = '❌ ' + err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   function refreshPreview() {
     const name = $('input[name=name]', root).value || 'New game';
@@ -647,6 +700,7 @@ function openGameForm(game, presetType) {
       notes: $('textarea[name=notes]', root).value,
       coverUrl: urlInput.value.trim(),
       coverFile: isNew ? '' : coverFile,
+      openExternal: $('input[name=openExternal]', root).checked,
       source: {
         type: typeSel.value,
         target: targetInput.value.trim(),
