@@ -19,6 +19,7 @@ const store = require('./lib/store');
 const launch = require('./lib/launch');
 const steamLib = require('./lib/steam');
 const scanLib = require('./lib/scan');
+const webview = require('./lib/webview');
 
 const PORT = Number(process.env.PORT || 8383);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -98,6 +99,7 @@ function cleanStr(v, max) {
 }
 
 const GAME_TYPES = new Set(['exe', 'uri', 'command', 'web']);
+const WEB_MODES = new Set(['proxy', 'direct', 'external']);
 const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 const COVER_ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 
@@ -111,6 +113,17 @@ function makeGame(body, base) {
   const srcIn = body.source && typeof body.source === 'object' ? body.source : base.source || {};
   const type = GAME_TYPES.has(srcIn.type) ? srcIn.type : 'exe';
   const name = cleanStr(body.name !== undefined ? body.name : base.name, 120).trim();
+
+  // web view mode: explicit → legacy openExternal → inherited from base → default
+  let webMode = null;
+  if (type === 'web') {
+    webMode = WEB_MODES.has(body.webMode) ? body.webMode : null;
+    if (!webMode && body.openExternal !== undefined) webMode = body.openExternal ? 'external' : 'direct';
+    if (!webMode && base && WEB_MODES.has(base.webMode)) webMode = base.webMode;
+    if (!webMode && base && base.openExternal) webMode = 'external';
+    if (!webMode) webMode = 'direct';
+  }
+
   const game = {
     id,
     name: name || 'Untitled',
@@ -128,7 +141,14 @@ function makeGame(body, base) {
     },
     coverUrl: cleanStr(body.coverUrl !== undefined ? body.coverUrl : base.coverUrl, 500).trim(),
     coverFile: cleanStr(body.coverFile !== undefined ? body.coverFile : base.coverFile, 200).trim(),
-    openExternal: body.openExternal !== undefined ? !!body.openExternal : !!(base && base.openExternal),
+    ...(type === 'web'
+      ? {
+          webMode,
+          webProxyAll:
+            body.webProxyAll !== undefined ? !!body.webProxyAll : !!(base && base.webProxyAll),
+          openExternal: webMode === 'external' // kept in sync for backwards compat
+        }
+      : {}),
     createdAt: Number.isFinite(body.createdAt) ? body.createdAt : base.createdAt || Date.now(),
     lastPlayedAt: Number.isFinite(body.lastPlayedAt) ? body.lastPlayedAt : base.lastPlayedAt || 0,
     playSeconds: Number.isFinite(body.playSeconds) ? Math.max(0, body.playSeconds) : base.playSeconds || 0,
@@ -175,8 +195,9 @@ function seedDemoIfNeeded() {
     {
       name: 'MOVY — Movies & TV',
       category: 'Streaming',
-      openExternal: true,
-      notes: 'Streaming site. movy.sx blocks iframe embedding, so this tile opens in your default browser. Open ✎ Edit → untick "Open externally" to retry the embedded view.',
+      webMode: 'proxy',
+      webProxyAll: false,
+      notes: 'Streaming site — plays inside the launcher via the built-in proxy player. Video trouble? ✎ Edit → tick "Route all media through launcher".',
       source: { type: 'web', target: 'https://www.movy.sx/', args: '', cwd: '' }
     }
   ];
@@ -200,6 +221,30 @@ function seedDemoIfNeeded() {
 }
 
 /* ------------------------------------------------------------------ */
+/* one-time migrations                                                */
+/* ------------------------------------------------------------------ */
+
+function migrateWebModes() {
+  // v1.1.0: web tiles gained an explicit webMode (proxy | direct | external).
+  // The v1.0.x MOVY tile was forced to external because movy.sx blocks iframe
+  // embedding — the built-in proxy player now solves that, so flip the seeded
+  // tile back to in-launcher playback. Tiles the user configured themselves
+  // (any explicit webMode) are left untouched.
+  const lib = store.getLibrary();
+  let changed = false;
+  for (const g of lib.games) {
+    if (!g.source || g.source.type !== 'web' || g.webMode) continue;
+    if (g.openExternal && /movy/i.test(String(g.name)) && /movy\.sx/i.test(String(g.source.target || ''))) {
+      g.webMode = 'proxy';
+      g.openExternal = false;
+      store.upsertGame(g);
+      changed = true;
+    }
+  }
+  if (changed) console.log('[myrog] migrated MOVY tile → proxy player (plays inside the launcher)');
+}
+
+/* ------------------------------------------------------------------ */
 /* routes                                                              */
 /* ------------------------------------------------------------------ */
 
@@ -208,7 +253,7 @@ async function handleApi(req, res, pathname, searchParams) {
 
   /* --- health / state --- */
   if (method === 'GET' && pathname === '/api/health') {
-    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.0.1', platform: process.platform });
+    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.1.0', platform: process.platform });
   }
 
   if (method === 'GET' && pathname === '/api/state') {
@@ -511,12 +556,52 @@ function serveStatic(req, res, pathname) {
 /* server                                                              */
 /* ------------------------------------------------------------------ */
 
+async function handleWebview(req, res, pathname) {
+  const rest = pathname.slice('/webview/'.length);
+  const slash = rest.indexOf('/');
+  const tileId = slash < 0 ? rest : rest.slice(0, slash);
+  const sub = slash < 0 ? '' : rest.slice(slash);
+  if (!ID_RE.test(tileId)) throw httpError(400, 'Bad webview id');
+  const game = store.getGame(tileId);
+  if (
+    !game ||
+    !game.source ||
+    game.source.type !== 'web' ||
+    !/^https?:\/\//i.test(String(game.source.target || ''))
+  ) {
+    throw httpError(404, 'No web tile is registered for this webview id');
+  }
+  try {
+    await webview.proxyWebview(game, tileId, sub, req, res);
+  } catch (err) {
+    if (!res.headersSent) {
+      const status = err && err.status && err.status < 500 ? err.status : 502;
+      res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+      const msg = String((err && err.message) || 'proxy error').replace(
+        /[<>&]/g,
+        (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c])
+      );
+      res.end(
+        '<html><body style="background:#10131b;color:#e9ecf4;font-family:system-ui,sans-serif;padding:48px 24px;text-align:center">' +
+          '<h2 style="color:#ff5470;margin-bottom:8px">⚠ Embedded view failed</h2>' +
+          '<p style="color:#99a1b6">' + msg + '</p>' +
+          '<p style="color:#99a1b6;font-size:13px;margin-top:16px">Close the view and try <b>↗ External</b>, or in ✎ Edit enable <b>"Route all media through launcher"</b>.</p>' +
+        '</body></html>'
+      );
+    } else {
+      try { res.destroy(); } catch (_) { /* ignore */ }
+    }
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
   try {
     if (pathname === '/api' || pathname.startsWith('/api/')) {
       await handleApi(req, res, pathname, url.searchParams);
+    } else if ((req.method === 'GET' || req.method === 'HEAD') && pathname.startsWith('/webview/')) {
+      await handleWebview(req, res, pathname);
     } else if (req.method === 'GET' || req.method === 'HEAD') {
       serveStatic(req, res, pathname);
     } else {
@@ -530,6 +615,7 @@ const server = http.createServer(async (req, res) => {
 
 store.load();
 seedDemoIfNeeded();
+migrateWebModes();
 
 server.listen(PORT, HOST, () => {
   console.log('');
