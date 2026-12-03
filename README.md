@@ -44,6 +44,19 @@ start msedge --app=http://localhost:8383
 
 Every tile supports: cover image (URL or **upload**), launch arguments, working directory, category tags, favorites, notes, playtime tracking and live **RUNNING** state.
 
+## Playing websites inside the launcher (proxy player)
+
+Most streaming sites — **movy.sx** included — send `X-Frame-Options` / `Content-Security-Policy` headers that make Chrome refuse to render them in an iframe ("refused to connect"). No iframe attribute can override that, so the launcher ships a small **rewriting proxy** instead:
+
+- Web tiles have a **view mode**: `⚡ proxy` (default for MOVY), `direct` (plain iframe) or `↗ external` (default browser).
+- In **proxy** mode the tile's iframe loads `/webview/<tileId>/…`. The launcher relays every request to the site, **strips the framing headers**, and rewrites the HTML/CSS/HLS URLs (plus `href`/`src`/`action`/`poster`/`srcset`, `@import`, `url()`, `<meta refresh>`, playlist lines) so links, scripts, styles and video stay inside the proxy.
+- An injected shim (`public/js/webview-shim.js`) keeps client-side navigation, `fetch`/XHR, forms, `window.open`, iframe `src` and the History API pointed back through the proxy, and a per-tile **cookie jar** preserves logins/sessions.
+- Media and byte-range requests stream through untouched (seeking works); responses over 24 MiB are passed through without rewriting.
+- If a video stream still refuses to play (some hosts check the request origin), open the tile's ✎ Edit and tick **"Route all media through launcher"** — this forces *every* media request through the proxy's `__u/` catch-all at the cost of extra bandwidth.
+- `↗ External` remains as a last-resort fallback for anything the proxy can't handle.
+
+> Note: this relays traffic through the launcher process on your own machine. It's meant for personal use with sites you're entitled to access; respect each site's terms of service and your local laws.
+
 ## Controller support (ROG Ally)
 
 Works with the Ally's built-in gamepad in the browser (Edge/Chrome — Gamepad API):
@@ -64,7 +77,7 @@ Keyboard also works: arrows move, `Enter` play, `/` search, `N` new game, `E` ed
 ## Features
 
 - 🎮 Console-style dark UI with accent theming (ROG red default, changeable in Settings)
-- 🌐 Embedded browser for web-app tiles (streaming sites, cloud games) with external-open fallback
+- 🌐 Embedded browser for web-app tiles (streaming sites, cloud games) with a built-in **rewriting proxy player** — plays sites that block iframe embedding (X-Frame-Options / CSP) right inside the launcher — plus external-open fallback
 - 🖥️ **Rainmeter skin** included (`rainmeter/`) — desktop widget showing what's running, last-played games and library stats, with one-click game launch
 - 🕒 Library grid + "Recently played" strip, search, category filters, 5 sort modes
 - ⏱ Playtime & launch tracking (accumulated per game, persisted)
@@ -86,7 +99,7 @@ Environment variables:
 | `MYROG_DATA` | `./data` | Library/settings/covers location |
 | `MYROG_NO_DEMO` | — | Set `1` to skip the 3 sample demo tiles on first run |
 
-First run seeds a starter library: three **Demo** tiles (CS2/Dota 2 cover art + one shell-command demo that shows the live RUNNING state) plus a **MOVY — Movies & TV** web tile (`https://www.movy.sx/`, opens in the embedded browser). Remove any of them via ✎ → Delete, or the demo tiles via **Settings → Remove demo tiles** — game files are never touched, only library entries.
+First run seeds a starter library: three **Demo** tiles (CS2/Dota 2 cover art + one shell-command demo that shows the live RUNNING state) plus a **MOVY — Movies & TV** web tile (`https://www.movy.sx/`, plays **inside the launcher** via the ⚡ proxy player). Remove any of them via ✎ → Delete, or the demo tiles via **Settings → Remove demo tiles** — game files are never touched, only library entries.
 
 > ⚠️ The server binds `0.0.0.0` by default so it's reachable on your network; it has no authentication. Use it on trusted networks, or set `HOST=127.0.0.1`.
 
@@ -104,6 +117,7 @@ POST   /api/scan/steam            { path } → parsed Steam library
 POST   /api/scan/folder           { path, exts, max } → .exe/.lnk list
 POST   /api/covers/:id            { dataUrl } → upload cover image
 POST   /api/web/probe             { url } → { reachable, status, frameBlocked } — checks X-Frame-Options/CSP before you add a web tile
+GET    /webview/:id/…             proxy player for a web tile — relays the site, strips framing headers, rewrites URLs (see below)
 PATCH  /api/settings              { deviceLabel, accent, steamPath, defaultCategory }
 DELETE /api/library               reset library
 GET    /api/drives                available drive letters
@@ -111,6 +125,8 @@ GET    /api/widget                plain-text feed (KEY value per line) for Rainm
 ```
 
 `source.type` is one of: `exe` (file path incl. `.lnk`/`.bat`), `web` (http(s) URL, opens in the embedded browser), `uri` (`steam://`, `com.epicgames.launcher://`, `https://`, …), `command` (raw shell command line).
+
+Web tiles also carry `webMode` (`proxy` | `direct` | `external`; the legacy `openExternal:true` maps to `external`) and `webProxyAll` (route every media request through the launcher's proxy — the fix for streams that refuse to play).
 
 ## Rainmeter integration
 

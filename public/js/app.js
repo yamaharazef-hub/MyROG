@@ -76,6 +76,18 @@ function slug(s) {
 
 const GAME_TYPES = new Set(['exe', 'uri', 'command', 'web']);
 
+function webModeOf(g) {
+  if (!g || !g.source || g.source.type !== 'web') return 'direct';
+  return g.webMode || (g.openExternal ? 'external' : 'direct');
+}
+
+function webModeTitle(g) {
+  const m = webModeOf(g);
+  if (m === 'external') return 'Opens in external browser';
+  if (m === 'proxy') return 'Plays inside the launcher via the built-in proxy player';
+  return 'Opens in an embedded iframe';
+}
+
 function dirnameJs(p) {
   return String(p || '').replace(/[\\/][^\\/]*$/, '');
 }
@@ -232,7 +244,7 @@ function tileHtml(g) {
         '<div class="tile-title" title="' + esc(g.name) + '">' + esc(g.name) + '</div>' +
         '<div class="tile-meta">' +
           (g.source && g.source.type === 'web'
-            ? '<span class="tag cat-web" title="' + (g.openExternal ? 'Opens in external browser' : 'Opens in embedded browser') + '">🌐 WEB' + (g.openExternal ? ' ↗' : '') + '</span>'
+            ? '<span class="tag cat-web" title="' + esc(webModeTitle(g)) + '">🌐 WEB' + (webModeOf(g) === 'external' ? ' ↗' : webModeOf(g) === 'proxy' ? ' ⚡' : '') + '</span>'
             : '') +
           '<span class="tag cat-' + slug(g.category) + '">' + esc(g.category) + '</span>' +
           (g.playSeconds ? '<span>⏱ ' + fmtPlaytime(g.playSeconds) + '</span>' : '') +
@@ -337,14 +349,15 @@ async function launchGame(id) {
   const g = getGame(id);
   if (!g) return;
   if (g.source && g.source.type === 'web') {
-    if (g.openExternal) {
+    const mode = webModeOf(g);
+    if (mode === 'external') {
       // open in the user's browser/tab instead of the embedded view
       window.open(g.source.target, '_blank', 'noopener');
       toast('Opening ' + g.name + '…', 'ok');
       api.post('/api/games/' + id + '/touch').then(() => refresh(true)).catch(() => {});
       return;
     }
-    openBrowserOverlay(g);
+    openBrowserOverlay(g, mode);
     return;
   }
   try {
@@ -383,24 +396,30 @@ async function deleteGame(id) {
 
 /* ---------------- embedded browser (web-app tiles) ---------------- */
 
-function openBrowserOverlay(g) {
+function openBrowserOverlay(g, mode) {
   const url = String((g.source && g.source.target) || '').trim();
   if (!url) { toast('This web app has no URL set', 'error'); return; }
+  mode = mode || webModeOf(g);
+  const proxying = mode === 'proxy';
+  const frameSrc = proxying ? '/webview/' + g.id + '/' : url;
+  const shown = proxying ? 'proxy player · ' + url : url;
 
   const back = document.createElement('div');
   back.className = 'browser-overlay';
   back.innerHTML =
     '<div class="browser-bar">' +
-      '<span class="browser-title">🌐 ' + esc(g.name) + '</span>' +
-      '<span class="browser-url muted">' + esc(url) + '</span>' +
+      '<span class="browser-title">🌐 ' + esc(g.name) + (proxying ? ' <span class="tag cat-web">⚡ proxy</span>' : '') + '</span>' +
+      '<span class="browser-url muted">' + esc(shown) + '</span>' +
       '<button class="btn" id="brReload" title="Reload">⟳</button>' +
       '<button class="btn br-external" id="brExt" title="Open in default browser">↗ External</button>' +
       '<button class="btn" id="brClose" title="Close (Esc)">✕ Close</button>' +
     '</div>' +
     '<div class="browser-wrap">' +
-      '<iframe id="brFrame" src="' + esc(url) + '" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="no-referrer"></iframe>' +
+      '<iframe id="brFrame" src="' + esc(frameSrc) + '" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="no-referrer"></iframe>' +
       '<div class="embed-hint" id="brHint" hidden>' +
-        'Stuck on <b>"refused to connect"</b> or a blank page? This site almost certainly blocks iframe embedding.<br>' +
+        (proxying
+          ? 'The proxy could not load this site (or it is down). Try <b>↗ External</b>, or in ✎ Edit switch the view mode.<br>'
+          : 'Stuck on <b>"refused to connect"</b> or a blank page? This site almost certainly blocks iframe embedding — try the <b>proxy mode</b> in ✎ Edit.<br>') +
         '<button class="btn br-external" id="brHintExt">↗ Open in browser instead</button>' +
       '</div>' +
     '</div>';
@@ -540,13 +559,19 @@ function openGameForm(game, presetType) {
           '<button class="btn" id="btnFind" type="button" title="Scan a folder for executables">Find…</button>' +
         '</div></div>' +
       '<div class="field span2" id="webOpts" hidden>' +
+        '<label class="field" style="margin-bottom:10px"><span>How this web app opens</span>' +
+          '<select name="webMode">' +
+            '<option value="proxy">⚡ Proxy player — plays inside the launcher (site is relayed through the launcher; works on sites that block embedding, e.g. movy.sx)</option>' +
+            '<option value="direct">Embedded iframe — direct connection (fastest; sites with X-Frame-Options/CSP will refuse)</option>' +
+            '<option value="external">↗ External browser (last resort — leaves the launcher window)</option>' +
+          '</select></label>' +
         '<div class="row" style="align-items:center">' +
           '<button class="btn" id="btnProbe" type="button" title="Ask the launcher server to check whether this site allows iframe embedding (X-Frame-Options / CSP)">Test embeddability</button>' +
           '<span id="probeResult" class="muted" style="font-size:12px;flex:1"></span>' +
         '</div>' +
         '<label class="check" style="margin-top:9px">' +
-          '<input type="checkbox" name="openExternal"' + (g.openExternal ? ' checked' : '') + '>' +
-          '<span>Open in external browser instead of the embedded view <span class="muted">(fixes "refused to connect" on sites that block embedding)</span></span>' +
+          '<input type="checkbox" name="webProxyAll">' +
+          '<span>Route all media through the launcher <span class="muted">(proxy fix for video streams that refuse to play — uses more of your bandwidth)</span></span>' +
         '</label>' +
       '</div>' +
       '<label class="field"><span>Launch arguments</span>' +
@@ -587,8 +612,10 @@ function openGameForm(game, presetType) {
   const targetLabel = $('#targetLabel', root);
   const btnFind = $('#btnFind', root);
   const webOpts = $('#webOpts', root);
+  const webModeSel = $('select[name=webMode]', root);
   const urlInput = $('input[name=coverUrl]', root);
   const preview = $('#coverPreview', root);
+  webModeSel.value = webModeOf(g);
 
   function applyType() {
     const t = typeSel.value;
@@ -626,8 +653,8 @@ function openGameForm(game, presetType) {
       if (!r.reachable) {
         res.innerHTML = '❌ Launcher could not reach the site (' + esc(r.error || 'unknown') + ') — it may still work in your browser.';
       } else if (r.frameBlocked) {
-        res.innerHTML = '⛔ Blocks embedding (HTTP ' + r.status + (r.xfo ? ' · ' + esc(r.xfo) : '') + ') — external mode enabled';
-        $('input[name=openExternal]', root).checked = true;
+        res.innerHTML = '⛔ Blocks embedding (HTTP ' + r.status + (r.xfo ? ' · ' + esc(r.xfo) : '') + ') — use ⚡ Proxy player, or keep ↗ External';
+        if (webModeSel.value === 'direct') webModeSel.value = 'external';
       } else {
         res.innerHTML = '✅ Allows embedding (HTTP ' + r.status + ')';
       }
@@ -700,7 +727,9 @@ function openGameForm(game, presetType) {
       notes: $('textarea[name=notes]', root).value,
       coverUrl: urlInput.value.trim(),
       coverFile: isNew ? '' : coverFile,
-      openExternal: $('input[name=openExternal]', root).checked,
+      webMode: webModeSel.value,
+      webProxyAll: $('input[name=webProxyAll]', root).checked,
+      openExternal: webModeSel.value === 'external',
       source: {
         type: typeSel.value,
         target: targetInput.value.trim(),
