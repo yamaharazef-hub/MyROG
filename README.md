@@ -54,6 +54,9 @@ Most streaming sites — **movy.sx** included — send `X-Frame-Options` / `Cont
 - An injected shim (`public/js/webview-shim.js`) keeps client-side navigation, `fetch`/XHR, forms, `window.open`, iframe/`video`/`source` `src`, dynamically-inserted nodes (via `MutationObserver`) and the History API pointed back through the proxy, and a per-tile **cookie jar** preserves logins/sessions. **POST/PUT/PATCH/DELETE** are forwarded, so logins and form submits work.
 - The proxy sends a browser `User-Agent` and sets `Referer` to the origin's root — many media hosts hotlink-guard on these.
 - A small **in-memory LRU cache** (≤48 MB) stores rewritten static assets (css/js/images/fonts) so repeat page loads are fast.
+- **Staying inside the player**: the player iframe is sandboxed (no top-navigation escape — frame-busting scripts can't hijack the launcher), an in-place ⟳ reload never bounces you to the raw site URL, and a watchdog snaps the view back if a page somehow navigates out of the proxy (rate-limited, with a hint to use ↗ External after repeated escapes).
+- **Referer fidelity**: proxied navigations and media carry the embedding page's URL as `Referer` upstream (`__mref` / `X-Myrog-Ref`), which is what hotlink-guarded stream hosts expect.
+- Aborted upstream requests when you close/reload the player, and a **debug feed** at `GET /api/webview/debug` (cache/jar stats + the last 40 proxy events with timings and errors) — useful when a site misbehaves.
 - Media and byte-range requests stream through untouched (seeking works); responses over 24 MiB are passed through without rewriting.
 - If a video stream *still* refuses to play, open the tile's ✎ Edit and tick **"Route all media through launcher"** (`webProxyAll`) — this forces *every* request, including cross-origin stream hosts and playlist segments, through the proxy at the cost of extra bandwidth. **It is on by default for the MOVY tile**, since streaming sites routinely block requests that come from the launcher origin. Picking `⚡ proxy` in the form auto-ticks it.
 - `↗ External` remains as a last-resort fallback for anything the proxy can't handle.
@@ -121,6 +124,7 @@ POST   /api/scan/folder           { path, exts, max } → .exe/.lnk list
 POST   /api/covers/:id            { dataUrl } → upload cover image
 POST   /api/web/probe             { url } → { reachable, status, frameBlocked } — checks X-Frame-Options/CSP before you add a web tile
 GET    /webview/:id/…             proxy player for a web tile — relays the site, strips framing headers, rewrites URLs (see below)
+GET    /api/webview/debug         proxy diagnostics — cache/jar stats + recent proxy events (url, status, ms, errors)
 PATCH  /api/settings              { deviceLabel, accent, steamPath, defaultCategory }
 DELETE /api/library               reset library
 GET    /api/drives                available drive letters

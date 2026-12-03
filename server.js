@@ -271,8 +271,12 @@ async function handleApi(req, res, pathname, searchParams) {
   const method = req.method;
 
   /* --- health / state --- */
+  if (method === 'GET' && pathname === '/api/webview/debug') {
+    return sendJson(res, 200, webview.getDebug());
+  }
+
   if (method === 'GET' && pathname === '/api/health') {
-    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.2.0', platform: process.platform });
+    return sendJson(res, 200, { ok: true, name: 'myrog-launcher', version: '1.2.1', platform: process.platform });
   }
 
   if (method === 'GET' && pathname === '/api/state') {

@@ -60,6 +60,10 @@
     var v = u.trim();
     if (!v) return null;
     if (v.indexOf(P) === 0) return v; // already proxied
+    // cheap reject before URL parsing: only http(s), protocol-relative and
+    // path-relative values can ever be ours
+    var c0 = v.charAt(0);
+    if (c0 !== '/' && c0 !== '.' && c0 !== 'h' && v.slice(0, 2) !== '//') return null;
     var a = abs(v);
     if (!a || !/^https?:/i.test(a)) return null; // skip data:, blob:, javascript:, mailto:…
     for (var i = 0; i < ORIGINS.length; i++) {
@@ -72,11 +76,19 @@
     return null;
   }
 
+  /* Navigational routes (/__u/) carry the embedding page's URL so the proxy
+     can present the Referer the target host expects. */
+  function withRef(r) {
+    if (!r || !DOC || r.indexOf(P + '__u/') !== 0) return r;
+    if (r.indexOf('__mref=') >= 0) return r;
+    return r + (r.indexOf('?') >= 0 ? '&' : '?') + '__mref=' + encodeURIComponent(DOC);
+  }
+
   /* ---- window.open: keep proxied pages inside the view ---- */
   var nativeOpen = window.open;
   window.open = function (u, name, feats) {
     if (typeof u === 'string' && u) {
-      var r = toProxy(u, 'embed');
+      var r = withRef(toProxy(u, 'embed'));
       if (r) {
         try { window.location.assign(r); } catch (_) { /* ignore */ }
         return window;
@@ -90,21 +102,34 @@
     var loc = window.location;
     var nativeAssign = loc.assign.bind(loc);
     var nativeReplace = loc.replace.bind(loc);
-    loc.assign = function (u) { return nativeAssign(toProxy(String(u), 'embed') || String(u)); };
-    loc.replace = function (u) { return nativeReplace(toProxy(String(u), 'embed') || String(u)); };
+    loc.assign = function (u) { return nativeAssign(withRef(toProxy(String(u), 'embed')) || String(u)); };
+    loc.replace = function (u) { return nativeReplace(withRef(toProxy(String(u), 'embed')) || String(u)); };
   } catch (_) { /* ignore */ }
 
-  /* ---- fetch ---- */
+  /* ---- fetch (routed requests carry X-Myrog-Ref so the proxy can send the
+         Referer the upstream host expects) ---- */
   var nativeFetch = window.fetch;
   if (nativeFetch) {
     window.fetch = function (input, init) {
       try {
-        if (typeof input === 'string') {
-          var r = toProxy(input, 'all');
-          if (r) input = r;
-        } else if (input && typeof input === 'object' && input.url) {
-          var r2 = toProxy(input.url, 'all');
-          if (r2) input = new Request(r2, input);
+        var orig = null;
+        if (typeof input === 'string') orig = input;
+        else if (input && typeof input === 'object' && input.url) orig = input.url;
+        if (orig) {
+          var a = abs(orig);
+          var r = a ? toProxy(a, 'all') : null;
+          if (r && r !== orig) {
+            if (typeof input === 'string') {
+              input = r;
+              init = init || {};
+              var hdrs = init.headers ? new Headers(init.headers) : new Headers();
+              if (DOC) hdrs.set('X-Myrog-Ref', DOC);
+              init.headers = hdrs;
+            } else {
+              input = new Request(r, input);
+              if (DOC) { try { input.headers.set('X-Myrog-Ref', DOC); } catch (_) { /* ignore */ } }
+            }
+          }
         }
       } catch (_) { /* ignore */ }
       return nativeFetch.call(window, input, init);
@@ -115,11 +140,23 @@
   var nativeXhrOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url) {
     var args = Array.prototype.slice.call(arguments);
+    this.__myrogRef = null;
     if (typeof url === 'string') {
-      var r = toProxy(url, 'all');
-      if (r) args[1] = r;
+      var a = abs(url);
+      var r = a ? toProxy(a, 'all') : null;
+      if (r) {
+        args[1] = r;
+        if (DOC) this.__myrogRef = DOC;
+      }
     }
     return nativeXhrOpen.apply(this, args);
+  };
+  var nativeXhrSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function () {
+    try {
+      if (this.__myrogRef) this.setRequestHeader('X-Myrog-Ref', this.__myrogRef);
+    } catch (_) { /* ignore */ }
+    return nativeXhrSend.apply(this, arguments);
   };
 
   /* ---- sendBeacon (best effort) ---- */
@@ -136,7 +173,7 @@
     if (!f || typeof f.getAttribute !== 'function') return;
     var action = f.getAttribute('action');
     if (action) {
-      var r = toProxy(action, 'embed');
+      var r = withRef(toProxy(action, 'embed'));
       if (r && r !== action) f.setAttribute('action', r);
     }
   }, true);
@@ -150,7 +187,7 @@
     var raw = a.getAttribute('href') || '';
     if (!raw || raw.charAt(0) === '#') return;
     if (raw.indexOf(P) === 0) return; // already proxied by static rewriting
-    var r = toProxy(a.href, 'embed');
+    var r = withRef(toProxy(a.href, 'embed'));
     if (!r || r === a.href) return;
     e.preventDefault();
     e.stopPropagation();
@@ -200,7 +237,7 @@
       return changed ? nv : null;
     }
     var kind = el && el.tagName === 'IFRAME' && name === 'src' ? 'embed' : 'all';
-    return toProxy(val, kind);
+    return withRef(toProxy(val, kind));
   }
   var nativeSetAttribute = Element.prototype.setAttribute;
   Element.prototype.setAttribute = function (name, value) {
@@ -227,7 +264,7 @@
         get: desc.get,
         set: function (v) {
           var r = null;
-          try { r = toProxy(String(v), kind); } catch (_) { r = null; }
+          try { r = withRef(toProxy(String(v), kind)); } catch (_) { r = null; }
           desc.set.call(this, r || String(v));
         }
       });
