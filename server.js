@@ -97,7 +97,7 @@ function cleanStr(v, max) {
   return typeof v === 'string' ? v.slice(0, max || 4000) : '';
 }
 
-const GAME_TYPES = new Set(['exe', 'uri', 'command']);
+const GAME_TYPES = new Set(['exe', 'uri', 'command', 'web']);
 const ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 const COVER_ID_RE = /^[A-Za-z0-9_-]{6,64}$/;
 
@@ -134,6 +134,9 @@ function makeGame(body, base) {
     launchCount: Number.isFinite(body.launchCount) ? Math.max(0, body.launchCount) : base.launchCount || 0
   };
   if (!game.source.target) throw httpError(400, 'A target (path, URI or command) is required.');
+  if (type === 'web' && !/^https?:\/\//i.test(game.source.target)) {
+    throw httpError(400, 'Web apps need an http:// or https:// URL');
+  }
   if (game.coverUrl && !/^(https?:|file:|\/)/i.test(game.coverUrl)) game.coverUrl = '';
   return game;
 }
@@ -167,12 +170,31 @@ function seedDemoIfNeeded() {
       category: 'Demo',
       notes: 'Runs a shell command — shows live "running" state + playtime. Delete me.',
       source: { type: 'command', target: 'sleep 10 || timeout /t 10', args: '', cwd: '' }
+    },
+    {
+      name: 'MOVY — Movies & TV',
+      category: 'Streaming',
+      notes: 'Streaming site — opens in the embedded browser. Esc or B closes it.',
+      source: { type: 'web', target: 'https://www.movy.sx/', args: '', cwd: '' }
     }
   ];
-  for (const d of demos) store.upsertGame(makeGame(d));
+  for (const d of demos) {
+    const game = makeGame(d);
+    // bundle a local cover for the MOVY web tile if shipped
+    if (game.category === 'Streaming' && game.source.type === 'web') {
+      const bundled = path.join(__dirname, 'assets', 'movy-cover.png');
+      if (fs.existsSync(bundled)) {
+        const fileName = game.id + '.png';
+        fs.mkdirSync(store.COVERS_DIR, { recursive: true });
+        fs.copyFileSync(bundled, path.join(store.COVERS_DIR, fileName));
+        game.coverFile = fileName;
+      }
+    }
+    store.upsertGame(game);
+  }
   settings.demoSeeded = true;
   store.saveSettings(settings);
-  console.log('[myrog] seeded demo tiles (category "Demo") — delete them anytime');
+  console.log('[myrog] seeded demo + streaming tiles — delete them anytime');
 }
 
 /* ------------------------------------------------------------------ */
@@ -195,6 +217,44 @@ async function handleApi(req, res, pathname, searchParams) {
       dataDir: store.DATA_DIR,
       serverTime: Date.now()
     });
+  }
+
+  /* plain-text feed for desktop widgets (Rainmeter WebParser & friends):
+     one "KEY value" per line; names are sanitized (no pipes/newlines) */
+  if (method === 'GET' && pathname === '/api/widget') {
+    const games = store.getLibrary().games;
+    const running = launch.listRunning();
+    const settings = store.getSettings();
+    const enc = (s) => String(s == null ? '' : s).replace(/[|\r\n\t]+/g, ' ').trim();
+    const byRecent = games
+      .filter((g) => g.lastPlayedAt)
+      .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt);
+    const byPlay = games.slice().sort((a, b) => (b.playSeconds || 0) - (a.playSeconds || 0));
+    const nameOf = (g) => (g ? enc(g.name) : '-');
+    const lines = [
+      'MYROG 1',
+      'DEVICE ' + enc(settings.deviceLabel),
+      'TOTAL ' + games.length,
+      'FAVORITES ' + games.filter((g) => g.favorite).length,
+      running.length ? 'RUNNING ' + enc(running[0].name) : 'RUNNING -',
+      running.length ? 'RUNNINGID ' + running[0].id : 'RUNNINGID -',
+      'RUNNERS ' + running.length
+    ];
+    for (let i = 1; i <= 3; i++) {
+      const g = byRecent[i - 1];
+      lines.push('LAST' + i + ' ' + nameOf(g));
+      lines.push('LAST' + i + 'ID ' + (g ? g.id : '-'));
+    }
+    for (let i = 1; i <= 3; i++) {
+      const g = byPlay[i - 1];
+      lines.push('TOP' + i + ' ' + (g && g.playSeconds ? nameOf(g) : '-'));
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*'
+    });
+    return res.end(lines.join('\n') + '\n');
   }
 
   /* --- settings --- */
@@ -268,6 +328,15 @@ async function handleApi(req, res, pathname, searchParams) {
     const body = await readJsonBody(req).catch(() => ({}));
     const result = launch.launchGame(game, { args: body.args });
     return sendJson(res, 200, result);
+  }
+
+  /* mark a game as played without spawning a process (used by web-app tiles) */
+  m = /^\/api\/games\/([A-Za-z0-9_-]{6,64})\/touch$/.exec(pathname);
+  if (m && method === 'POST') {
+    const game = store.getGame(m[1]);
+    if (!game) throw httpError(404, 'Game not found');
+    store.touchLaunch(m[1]);
+    return sendJson(res, 200, { ok: true });
   }
 
   /* --- whole-library reset --- */

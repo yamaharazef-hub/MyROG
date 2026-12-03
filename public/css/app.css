@@ -677,6 +677,62 @@ body {
 @keyframes toastIn { from { transform: translateX(16px); opacity: 0; } to { transform: none; opacity: 1; } }
 .toast.out { opacity: 0; transform: translateX(16px); transition: all 0.25s; }
 
+/* ---------------- embedded browser overlay (web-app tiles) ---------------- */
+
+.browser-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: #04060a;
+  display: flex;
+  flex-direction: column;
+  animation: fadeIn 0.14s ease-out;
+}
+.browser-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+.browser-title { font-weight: 700; font-size: 13.5px; white-space: nowrap; }
+.browser-url {
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+.browser-bar .btn { padding: 6px 11px; font-size: 12px; flex-shrink: 0; }
+.browser-wrap { position: relative; flex: 1; min-height: 0; }
+.browser-wrap iframe {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #000;
+}
+.embed-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  background: rgba(18, 21, 30, 0.96);
+  border: 1px solid var(--warn);
+  color: var(--text);
+  padding: 11px 16px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  max-width: min(560px, 86%);
+  text-align: center;
+  box-shadow: var(--shadow);
+}
+.tag.cat-web { color: #7dd3fc; border-color: rgba(125, 211, 252, 0.45); }
+
 /* ---------------- responsive ---------------- */
 
 @media (max-width: 900px) {

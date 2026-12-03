@@ -74,6 +74,8 @@ function slug(s) {
   return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 }
 
+const GAME_TYPES = new Set(['exe', 'uri', 'command', 'web']);
+
 function dirnameJs(p) {
   return String(p || '').replace(/[\\/][^\\/]*$/, '');
 }
@@ -229,6 +231,7 @@ function tileHtml(g) {
       '<div class="tile-info">' +
         '<div class="tile-title" title="' + esc(g.name) + '">' + esc(g.name) + '</div>' +
         '<div class="tile-meta">' +
+          (g.source && g.source.type === 'web' ? '<span class="tag cat-web">🌐 WEB</span>' : '') +
           '<span class="tag cat-' + slug(g.category) + '">' + esc(g.category) + '</span>' +
           (g.playSeconds ? '<span>⏱ ' + fmtPlaytime(g.playSeconds) + '</span>' : '') +
           (g.lastPlayedAt ? '<span>· ' + timeAgo(g.lastPlayedAt) + '</span>' : '') +
@@ -331,6 +334,10 @@ function moveSelection(delta) {
 async function launchGame(id) {
   const g = getGame(id);
   if (!g) return;
+  if (g.source && g.source.type === 'web') {
+    openBrowserOverlay(g);
+    return;
+  }
   try {
     const r = await api.post('/api/games/' + id + '/launch');
     toast(r.already ? g.name + ' is already running' : 'Launching ' + g.name + '…', r.already ? 'warn' : 'ok');
@@ -363,6 +370,59 @@ async function deleteGame(id) {
   } catch (e) {
     toast(e.message, 'error');
   }
+}
+
+/* ---------------- embedded browser (web-app tiles) ---------------- */
+
+function openBrowserOverlay(g) {
+  const url = String((g.source && g.source.target) || '').trim();
+  if (!url) { toast('This web app has no URL set', 'error'); return; }
+
+  const back = document.createElement('div');
+  back.className = 'browser-overlay';
+  back.innerHTML =
+    '<div class="browser-bar">' +
+      '<span class="browser-title">🌐 ' + esc(g.name) + '</span>' +
+      '<span class="browser-url muted">' + esc(url) + '</span>' +
+      '<button class="btn" id="brReload" title="Reload">⟳</button>' +
+      '<button class="btn" id="brExt" title="Open in default browser">↗ External</button>' +
+      '<button class="btn" id="brClose" title="Close (Esc)">✕ Close</button>' +
+    '</div>' +
+    '<div class="browser-wrap">' +
+      '<iframe id="brFrame" src="' + esc(url) + '" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="no-referrer"></iframe>' +
+      '<div class="embed-hint" id="brHint" hidden>Site is taking a while — some sites block embedding. Use <b>↗ External</b> to open it in your browser instead.</div>' +
+    '</div>';
+  document.body.appendChild(back);
+
+  const m = {
+    root: back,
+    close() {
+      back.remove();
+      const i = state.modalStack.indexOf(m);
+      if (i >= 0) state.modalStack.splice(i, 1);
+    }
+  };
+  state.modalStack.push(m);
+
+  const frame = $('#brFrame', back);
+  const hint = $('#brHint', back);
+  let loaded = false;
+  let hintTimer = 0;
+  const armHint = () => {
+    loaded = false;
+    hint.hidden = true;
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(() => { if (!loaded) hint.hidden = false; }, 9000);
+  };
+  frame.addEventListener('load', () => { loaded = true; hint.hidden = true; });
+  armHint();
+
+  $('#brClose', back).addEventListener('click', m.close);
+  $('#brReload', back).addEventListener('click', () => { frame.src = url; armHint(); });
+  $('#brExt', back).addEventListener('click', () => window.open(url, '_blank', 'noopener'));
+
+  // record the play even though no process is spawned
+  api.post('/api/games/' + g.id + '/touch').then(() => refresh(true)).catch(() => {});
 }
 
 function toggleFullscreen() {
@@ -426,7 +486,7 @@ function coverImgHtml(g, dataUrl) {
   return src ? fallback + '<img src="' + esc(src) + '" alt="" onerror="this.remove()">' : fallback;
 }
 
-function openGameForm(game) {
+function openGameForm(game, presetType) {
   const isNew = !game;
   const g = game || {
     id: uuid(),
@@ -436,7 +496,7 @@ function openGameForm(game) {
     notes: '',
     coverUrl: '',
     coverFile: '',
-    source: { type: 'exe', target: '', args: '', cwd: '' }
+    source: { type: GAME_TYPES.has(presetType) ? presetType : 'exe', target: '', args: '', cwd: '' }
   };
   const src = g.source || { type: 'exe', target: '', args: '', cwd: '' };
   const cats = [...categoryCounts().keys()].sort();
@@ -450,7 +510,8 @@ function openGameForm(game) {
       '<label class="field"><span>Source type</span>' +
         '<select name="type">' +
           '<option value="exe"' + (src.type === 'exe' ? ' selected' : '') + '>Executable / shortcut (.exe, .lnk, .bat)</option>' +
-          '<option value="uri"' + (src.type === 'uri' ? ' selected' : '') + '>Protocol / link (steam://, epic, https://…)</option>' +
+          '<option value="web"' + (src.type === 'web' ? ' selected' : '') + '>Web app / streaming site (embedded browser)</option>' +
+          '<option value="uri"' + (src.type === 'uri' ? ' selected' : '') + '>Protocol / link (steam://, com.epicgames…)</option>' +
           '<option value="command"' + (src.type === 'command' ? ' selected' : '') + '>Command line (shell)</option>' +
         '</select></label>' +
       '<label class="field"><span>Category</span>' +
@@ -507,6 +568,10 @@ function openGameForm(game) {
       targetLabel.textContent = 'Executable / shortcut path';
       targetInput.placeholder = 'C:\\Games\\MyGame\\game.exe';
       btnFind.hidden = false;
+    } else if (t === 'web') {
+      targetLabel.textContent = 'Website URL';
+      targetInput.placeholder = 'https://www.movy.sx/';
+      btnFind.hidden = true;
     } else if (t === 'uri') {
       targetLabel.textContent = 'Protocol URI / link';
       targetInput.placeholder = 'steam://rungameid/730  ·  com.epicgames.launcher://apps/…?action=launch  ·  https://cloud.site';
@@ -617,6 +682,7 @@ function openGameForm(game) {
   });
 
   if (!isNew) {
+    if (src.type === 'web') $('#btnLaunch', footer).textContent = '▶ Open';
     $('#btnDelete', footer).addEventListener('click', async () => {
       if (!confirm('Delete "' + g.name + '" from the library?\n(This does not delete any files.)')) return;
       try {
@@ -1041,6 +1107,7 @@ function bindTopbar() {
   $('#btnSteam').addEventListener('click', openSteamScan);
   $('#emptySteam').addEventListener('click', openSteamScan);
   $('#btnFolder').addEventListener('click', () => openFolderScan({ mode: 'multi' }));
+  $('#btnWeb').addEventListener('click', () => openGameForm(null, 'web'));
   $('#emptyFolder').addEventListener('click', () => openFolderScan({ mode: 'multi' }));
   $('#btnSettings').addEventListener('click', openSettings);
   $('#btnFull').addEventListener('click', toggleFullscreen);
