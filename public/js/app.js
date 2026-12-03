@@ -418,8 +418,8 @@ function openBrowserOverlay(g, mode) {
       '<iframe id="brFrame" src="' + esc(frameSrc) + '" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="no-referrer"></iframe>' +
       '<div class="embed-hint" id="brHint" hidden>' +
         (proxying
-          ? 'The proxy could not load this site (or it is down). Try <b>↗ External</b>, or in ✎ Edit switch the view mode.<br>'
-          : 'Stuck on <b>"refused to connect"</b> or a blank page? This site almost certainly blocks iframe embedding — try the <b>proxy mode</b> in ✎ Edit.<br>') +
+          ? 'The proxy could not load this site (or it is down). Try <b>↗ External</b>, or in ✎ Edit switch the view mode. Page opens but a video won\'t play? ✎ Edit → make sure <b>"Route all media through launcher"</b> is ticked.<br>'
+          : 'Stuck on <b>"refused to connect"</b> or a blank page? This site almost certainly blocks iframe embedding — try the <b>⚡ proxy mode</b> in ✎ Edit.<br>') +
         '<button class="btn br-external" id="brHintExt">↗ Open in browser instead</button>' +
       '</div>' +
     '</div>';
@@ -561,7 +561,7 @@ function openGameForm(game, presetType) {
       '<div class="field span2" id="webOpts" hidden>' +
         '<label class="field" style="margin-bottom:10px"><span>How this web app opens</span>' +
           '<select name="webMode">' +
-            '<option value="proxy">⚡ Proxy player — plays inside the launcher (site is relayed through the launcher; works on sites that block embedding, e.g. movy.sx)</option>' +
+            '<option value="proxy">⚡ Proxy player — plays inside the launcher (relays the site AND its embedded video players; works on sites that block embedding, e.g. movy.sx)</option>' +
             '<option value="direct">Embedded iframe — direct connection (fastest; sites with X-Frame-Options/CSP will refuse)</option>' +
             '<option value="external">↗ External browser (last resort — leaves the launcher window)</option>' +
           '</select></label>' +
@@ -571,7 +571,7 @@ function openGameForm(game, presetType) {
         '</div>' +
         '<label class="check" style="margin-top:9px">' +
           '<input type="checkbox" name="webProxyAll">' +
-          '<span>Route all media through the launcher <span class="muted">(proxy fix for video streams that refuse to play — uses more of your bandwidth)</span></span>' +
+          '<span>Route all media through the launcher <span class="muted">(recommended for streaming sites — fixes players/videos that refuse to play or hang loading; uses more bandwidth)</span></span>' +
         '</label>' +
       '</div>' +
       '<label class="field"><span>Launch arguments</span>' +
@@ -640,6 +640,15 @@ function openGameForm(game, presetType) {
   }
   typeSel.addEventListener('change', applyType);
   applyType();
+
+  // picking the proxy player implies relaying media too (that is what makes
+  // streaming sites actually play) — unless the user explicitly unticked it
+  const allCb = $('input[name=webProxyAll]', root);
+  let allTouched = false;
+  allCb.addEventListener('change', () => { allTouched = true; });
+  webModeSel.addEventListener('change', () => {
+    if (webModeSel.value === 'proxy' && !allTouched && !allCb.checked) allCb.checked = true;
+  });
 
   $('#btnProbe', root).addEventListener('click', async () => {
     const res = $('#probeResult', root);

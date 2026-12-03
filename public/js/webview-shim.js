@@ -3,49 +3,80 @@
    MyROG webview shim — keeps a proxied site inside the launcher.
 
    Injected into every HTML document served through
-   /webview/<tileId>/. The server sets window.__MYROG_WV__ first:
-     P    — proxy prefix, e.g. "/webview/abc123/"
-     O    — upstream origin, e.g. "https://www.movy.sx"
-     HOST — upstream host[:port]
-     ALL  — route every fetch/XHR through the proxy (__u/)
+   /webview/<tileId>/… The server sets window.__MYROG_WV__ first:
+     P       — proxy prefix, e.g. "/webview/abc123/"
+     O       — context origin, e.g. "https://www.movy.sx"
+     HOST    — context host[:port]
+     ORIGINS — array of context origins (scheme variants)
+     ALL     — route every fetch/XHR/media through the proxy
+     U       — 1 when this document itself was fetched via /__u/
+               (a nested, third-party document — own-origin URLs go
+               through /__u/ and <base> injection makes relative
+               URLs resolve against the upstream document)
    ================================================================ */
 (function () {
   var cfg = window.__MYROG_WV__;
   if (!cfg || !cfg.P || !cfg.O) return;
   var P = cfg.P;
   var O = cfg.O;
-  var HOST = cfg.HOST;
-  var ALL = !!cfg.ALL;
+  var ORIGINS = cfg.ORIGINS && cfg.ORIGINS.length ? cfg.ORIGINS : [cfg.O];
+  var U = !!cfg.U;
+  var ALL = !!cfg.ALL || U; // nested docs always route everything
+  var DOC = cfg.DOC || null; // the document's real (upstream) URL
 
-  /* Resolve a URL into the proxy. Returns null when it is not ours. */
-  function proxyOf(u) {
-    if (typeof u !== 'string' || !u) return null;
-    if (u.indexOf(P) === 0) return u;
-    if (u === O || u.indexOf(O + '/') === 0) return P + u.slice(O.length).replace(/^\/+/, '');
-    if (u.indexOf(O + '?') === 0) return P + u.slice(O.length);
-    var pr = '//' + HOST;
-    if (u === pr || u.indexOf(pr + '/') === 0) return P + u.slice(pr.length).replace(/^\/+/, '');
-    if (u.indexOf(pr + '?') === 0) return P + u.slice(pr.length);
-    if (u.charAt(0) === '/' && u.charAt(1) !== '/') return P + u.slice(1);
-    return null;
+  /* Resolution base for relative URLs: the upstream document URL when the
+     server told us (so 'api/x' means the upstream path, not the /webview/
+     mirror path), otherwise the document base/location. */
+  function resolveBase() {
+    if (DOC) {
+      try { new URL('.', DOC); return DOC; } catch (_) { /* fall through */ }
+    }
+    try { return document.baseURI || window.location.href; } catch (_) { return window.location.href; }
   }
-
-  function route(u) {
-    var r = proxyOf(u);
-    if (r !== null) return r;
-    if (ALL && /^https?:\/\//i.test(u)) return P + '__u/' + encodeURIComponent(u);
-    return null;
-  }
-
   function abs(u) {
-    try { return new URL(u, window.location.href).href; } catch (_) { return u; }
+    try { return new URL(u, resolveBase()).href; } catch (_) { return null; }
+  }
+  function encRoute(a) { return P + '__u/' + encodeURIComponent(a); }
+  function pathRoute(a) {
+    for (var i = 0; i < ORIGINS.length; i++) {
+      var o = ORIGINS[i];
+      if (a === o) return P;
+      if (a.indexOf(o + '/') === 0) return P + a.slice(o.length).replace(/^\/+/, '');
+      if (a.indexOf(o + '?') === 0) return P + a.slice(o.length);
+    }
+    return null;
+  }
+
+  /* Resolve a URL into the proxy.
+     kind 'embed' — navigational (iframes, links, window.open, forms):
+                    cross-origin URLs are proxied too, because embed
+                    players and target pages usually block/break when
+                    loaded from the launcher origin directly.
+     kind 'all'   — data (fetch/XHR/media/beacon): cross-origin only
+                    when ALL is on.
+     Returns null when the URL should stay untouched. */
+  function toProxy(u, kind) {
+    if (typeof u !== 'string' || !u) return null;
+    var v = u.trim();
+    if (!v) return null;
+    if (v.indexOf(P) === 0) return v; // already proxied
+    var a = abs(v);
+    if (!a || !/^https?:/i.test(a)) return null; // skip data:, blob:, javascript:, mailto:…
+    for (var i = 0; i < ORIGINS.length; i++) {
+      var o = ORIGINS[i];
+      if (a === o || a.indexOf(o + '/') === 0 || a.indexOf(o + '?') === 0) {
+        return U ? encRoute(a) : (pathRoute(a) || encRoute(a));
+      }
+    }
+    if (ALL || kind === 'embed') return encRoute(a);
+    return null;
   }
 
   /* ---- window.open: keep proxied pages inside the view ---- */
   var nativeOpen = window.open;
   window.open = function (u, name, feats) {
     if (typeof u === 'string' && u) {
-      var r = proxyOf(abs(u));
+      var r = toProxy(u, 'embed');
       if (r) {
         try { window.location.assign(r); } catch (_) { /* ignore */ }
         return window;
@@ -54,13 +85,13 @@
     return nativeOpen.call(window, u, name, feats);
   };
 
-  /* ---- location.assign / location.replace ---- */
+  /* ---- location.assign / replace ---- */
   try {
     var loc = window.location;
     var nativeAssign = loc.assign.bind(loc);
     var nativeReplace = loc.replace.bind(loc);
-    loc.assign = function (u) { return nativeAssign(route(String(u)) || String(u)); };
-    loc.replace = function (u) { return nativeReplace(route(String(u)) || String(u)); };
+    loc.assign = function (u) { return nativeAssign(toProxy(String(u), 'embed') || String(u)); };
+    loc.replace = function (u) { return nativeReplace(toProxy(String(u), 'embed') || String(u)); };
   } catch (_) { /* ignore */ }
 
   /* ---- fetch ---- */
@@ -69,10 +100,10 @@
     window.fetch = function (input, init) {
       try {
         if (typeof input === 'string') {
-          var r = route(input);
+          var r = toProxy(input, 'all');
           if (r) input = r;
         } else if (input && typeof input === 'object' && input.url) {
-          var r2 = route(input.url);
+          var r2 = toProxy(input.url, 'all');
           if (r2) input = new Request(r2, input);
         }
       } catch (_) { /* ignore */ }
@@ -85,7 +116,7 @@
   XMLHttpRequest.prototype.open = function (method, url) {
     var args = Array.prototype.slice.call(arguments);
     if (typeof url === 'string') {
-      var r = route(url);
+      var r = toProxy(url, 'all');
       if (r) args[1] = r;
     }
     return nativeXhrOpen.apply(this, args);
@@ -95,7 +126,7 @@
   if (navigator.sendBeacon) {
     var nativeBeacon = navigator.sendBeacon.bind(navigator);
     navigator.sendBeacon = function (u, data) {
-      return nativeBeacon(route(String(u)) || String(u), data);
+      return nativeBeacon(toProxy(String(u), 'all') || String(u), data);
     };
   }
 
@@ -105,12 +136,13 @@
     if (!f || typeof f.getAttribute !== 'function') return;
     var action = f.getAttribute('action');
     if (action) {
-      var r = proxyOf(abs(action));
+      var r = toProxy(action, 'embed');
       if (r && r !== action) f.setAttribute('action', r);
     }
   }, true);
 
-  /* ---- clicks on JS-generated links (static hrefs are rewritten server-side) ---- */
+  /* ---- clicks on links (static hrefs are rewritten server-side; this
+         catches JS-generated ones and cross-origin embed navigations) ---- */
   document.addEventListener('click', function (e) {
     var t = e.target;
     var a = t && t.closest ? t.closest('a[href]') : null;
@@ -118,33 +150,151 @@
     var raw = a.getAttribute('href') || '';
     if (!raw || raw.charAt(0) === '#') return;
     if (raw.indexOf(P) === 0) return; // already proxied by static rewriting
-    var r = proxyOf(a.href);
-    if (!r) return;
+    var r = toProxy(a.href, 'embed');
+    if (!r || r === a.href) return;
     e.preventDefault();
+    e.stopPropagation();
     try { window.location.assign(r); } catch (_) { /* ignore */ }
   }, true);
 
-  /* ---- history API: never hand absolute upstream URLs to pushState (SecurityError) ---- */
+  /* ---- history API: never hand absolute upstream URLs to pushState
+         (SecurityError); nested-doc pushes become same-origin /__u/ paths ---- */
   ['pushState', 'replaceState'].forEach(function (m) {
     var native = history[m].bind(history);
     history[m] = function (state, title, url) {
       if (typeof url === 'string' && url) {
-        var r = proxyOf(abs(url));
+        var r = toProxy(url, 'embed');
         if (r) url = r;
       }
-      return native(state, title, url);
+      try {
+        return native(state, title, url);
+      } catch (_) {
+        // last resort: same-origin /__u/ path never throws
+        if (typeof url === 'string' && url) {
+          var a = abs(url);
+          if (a && /^https?:/i.test(a)) {
+            try { return native(state, title, encRoute(a)); } catch (__) { /* ignore */ }
+          }
+        }
+        return undefined;
+      }
     };
   });
 
-  /* ---- iframe src assignments ---- */
-  try {
-    var desc = Object.getOwnPropertyDescriptor(window.HTMLIFrameElement.prototype, 'src');
-    if (desc && desc.set && desc.get) {
-      Object.defineProperty(window.HTMLIFrameElement.prototype, 'src', {
+  /* ---- attribute funnel: setAttribute('src'|'href'|…) ---- */
+  var ATTRS = { src: 1, href: 1, action: 1, poster: 1, 'data-src': 1, 'data-poster': 1, 'xlink:href': 1 };
+  function routeAttrValue(el, name, val) {
+    if (typeof val !== 'string' || !val) return null;
+    if (name === 'srcset') {
+      var changed = false;
+      var nv = val
+        .split(',')
+        .map(function (part) {
+          var bits = part.trim().split(/\s+/);
+          if (!bits[0]) return part;
+          var r = toProxy(bits[0], 'all');
+          if (r && r !== bits[0]) { changed = true; bits[0] = r; }
+          return bits.join(' ');
+        })
+        .join(',');
+      return changed ? nv : null;
+    }
+    var kind = el && el.tagName === 'IFRAME' && name === 'src' ? 'embed' : 'all';
+    return toProxy(val, kind);
+  }
+  var nativeSetAttribute = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function (name, value) {
+    try {
+      var lname = String(name).toLowerCase();
+      if (ATTRS[lname] || lname === 'srcset') {
+        var nv = routeAttrValue(this, lname, value);
+        if (nv && nv !== value) {
+          return nativeSetAttribute.call(this, name, nv);
+        }
+      }
+    } catch (_) { /* ignore */ }
+    return nativeSetAttribute.call(this, name, value);
+  };
+
+  /* ---- property setters: el.src = … / el.href = … on media, scripts,
+         links, images and iframes (setAttribute above covers the rest) ---- */
+  function hookProp(proto, prop, kind) {
+    try {
+      var desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (!desc || !desc.set || !desc.get) return;
+      Object.defineProperty(proto, prop, {
         configurable: true,
         get: desc.get,
-        set: function (v) { desc.set.call(this, route(String(v)) || String(v)); }
+        set: function (v) {
+          var r = null;
+          try { r = toProxy(String(v), kind); } catch (_) { r = null; }
+          desc.set.call(this, r || String(v));
+        }
       });
+    } catch (_) { /* ignore */ }
+  }
+  if (window.HTMLIFrameElement) hookProp(window.HTMLIFrameElement.prototype, 'src', 'embed');
+  if (window.HTMLMediaElement) {
+    hookProp(window.HTMLMediaElement.prototype, 'src', 'all');
+    hookProp(window.HTMLMediaElement.prototype, 'poster', 'all');
+  }
+  if (window.HTMLSourceElement) hookProp(window.HTMLSourceElement.prototype, 'src', 'all');
+  if (window.HTMLScriptElement) hookProp(window.HTMLScriptElement.prototype, 'src', 'all');
+  if (window.HTMLImageElement) hookProp(window.HTMLImageElement.prototype, 'src', 'all');
+  if (window.HTMLLinkElement) hookProp(window.HTMLLinkElement.prototype, 'href', 'all');
+
+  /* ---- MutationObserver: dynamically inserted nodes (innerHTML,
+         appendChild, framework renders) get the same treatment ---- */
+  function processElement(el) {
+    if (!el || el.nodeType !== 1 || !el.getAttribute) return;
+    var i, name, val, nv;
+    var names = ['src', 'href', 'action', 'poster', 'data-src', 'data-poster', 'srcset', 'xlink:href'];
+    for (i = 0; i < names.length; i++) {
+      name = names[i];
+      if (!el.hasAttribute || !el.hasAttribute(name)) continue;
+      val = el.getAttribute(name);
+      nv = routeAttrValue(el, name, val);
+      if (nv && nv !== val) {
+        try { nativeSetAttribute.call(el, name, nv); } catch (_) { /* ignore */ }
+      }
+    }
+  }
+  function processNode(node) {
+    if (!node) return;
+    if (node.nodeType === 1) {
+      processElement(node);
+      var els = node.querySelectorAll ? node.querySelectorAll('[src],[href],[action],[poster],[data-src],[data-poster],[srcset]') : [];
+      for (var i = 0; i < els.length; i++) processElement(els[i]);
+    } else if (node.nodeType === 11 && node.querySelectorAll) { // document fragment
+      var els2 = node.querySelectorAll('[src],[href],[action],[poster],[data-src],[data-poster],[srcset]');
+      for (var j = 0; j < els2.length; j++) processElement(els2[j]);
+    }
+  }
+  try {
+    if (window.MutationObserver && document.documentElement) {
+      var observer = new MutationObserver(function (records) {
+        for (var i = 0; i < records.length; i++) {
+          var rec = records[i];
+          if (rec.type === 'attributes') processElement(rec.target);
+          else if (rec.addedNodes) {
+            for (var j = 0; j < rec.addedNodes.length; j++) processNode(rec.addedNodes[j]);
+          }
+        }
+      });
+      var startObserve = function () {
+        try {
+          observer.observe(document.documentElement, {
+            subtree: true, childList: true, attributes: true,
+            attributeFilter: ['src', 'href', 'action', 'poster', 'data-src', 'data-poster', 'srcset', 'xlink:href']
+          });
+        } catch (_) { /* ignore */ }
+      };
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', startObserve, { once: true });
+        startObserve(); // best effort even before DOMContentLoaded
+      } else {
+        startObserve();
+      }
     }
   } catch (_) { /* ignore */ }
 })();
