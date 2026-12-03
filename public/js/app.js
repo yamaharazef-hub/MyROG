@@ -415,7 +415,7 @@ function openBrowserOverlay(g, mode) {
       '<button class="btn" id="brClose" title="Close (Esc)">✕ Close</button>' +
     '</div>' +
     '<div class="browser-wrap">' +
-      '<iframe id="brFrame" src="' + esc(frameSrc) + '" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="no-referrer"></iframe>' +
+      '<iframe id="brFrame" src="' + esc(frameSrc) + '" allow="autoplay; fullscreen; encrypted-media; picture-in-picture; clipboard-read" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads allow-modals"></iframe>' +
       '<div class="embed-hint" id="brHint" hidden>' +
         (proxying
           ? 'The proxy could not load this site (or it is down). Try <b>↗ External</b>, or in ✎ Edit switch the view mode. Page opens but a video won\'t play? ✎ Edit → make sure <b>"Route all media through launcher"</b> is ticked.<br>'
@@ -425,9 +425,11 @@ function openBrowserOverlay(g, mode) {
     '</div>';
   document.body.appendChild(back);
 
+  let watchTimer = 0;
   const m = {
     root: back,
     close() {
+      if (watchTimer) { clearInterval(watchTimer); watchTimer = 0; }
       back.remove();
       const i = state.modalStack.indexOf(m);
       if (i >= 0) state.modalStack.splice(i, 1);
@@ -439,22 +441,76 @@ function openBrowserOverlay(g, mode) {
   const hint = $('#brHint', back);
   let loaded = false;
   let hintTimer = 0;
+  // proxied sites can be slow to first byte (the proxy buffers + rewrites);
+  // don't cry "stuck" after 4s like the direct mode can afford to
+  const hintDelay = proxying ? 12000 : 4000;
   const armHint = () => {
     loaded = false;
     hint.hidden = true;
     clearTimeout(hintTimer);
-    hintTimer = setTimeout(() => { if (!loaded) hint.hidden = false; }, 4000);
+    hintTimer = setTimeout(() => { if (!loaded) hint.hidden = false; }, hintDelay);
   };
   frame.addEventListener('load', () => { loaded = true; hint.hidden = true; });
   armHint();
 
   $('#brClose', back).addEventListener('click', m.close);
-  $('#brReload', back).addEventListener('click', () => { frame.src = url; armHint(); });
+  $('#brReload', back).addEventListener('click', () => {
+    // reload the CURRENT page in place. In proxy mode that's a same-origin
+    // reload; if the iframe somehow escaped (cross-origin), fall back to the
+    // proxy root — never to the raw site URL, which Chrome would block with
+    // "refused to connect".
+    let reloaded = false;
+    if (proxying) {
+      try {
+        const href = frame.contentWindow.location.href;
+        if (href && href.indexOf(window.location.origin + '/webview/') === 0) {
+          frame.contentWindow.location.reload();
+          reloaded = true;
+        }
+      } catch (_) { reloaded = false; }
+    }
+    if (!reloaded) frame.src = frameSrc;
+    armHint();
+  });
   $('#brExt', back).addEventListener('click', () => window.open(url, '_blank', 'noopener'));
   $('#brHintExt', back).addEventListener('click', () => {
     window.open(url, '_blank', 'noopener');
     m.close();
   });
+
+  // Escape watchdog: a page can still break out of the player through
+  // navigations the in-page shim cannot intercept (window.location = …,
+  // frame-busting scripts). A same-origin iframe exposes .location; once
+  // reading it throws, the frame has gone cross-origin — snap it back to the
+  // last proxied page. Rate-limited; gives up after repeated escapes.
+  if (proxying) {
+    let snaps = 0;
+    let snapWindowStart = 0;
+    let lastGood = '';
+    let gaveUp = false;
+    watchTimer = setInterval(() => {
+      if (gaveUp) return;
+      let href = null;
+      try { href = frame.contentWindow.location.href; } catch (_) { href = null; }
+      if (href === null) {
+        const now = Date.now();
+        if (!snapWindowStart || now - snapWindowStart > 20000) { snaps = 0; snapWindowStart = now; }
+        snaps += 1;
+        if (snaps >= 3) {
+          gaveUp = true;
+          if (watchTimer) { clearInterval(watchTimer); watchTimer = 0; }
+          toast(g.name + ' keeps leaving the player — ↗ External may work better', 'error');
+          return;
+        }
+        try { frame.src = lastGood || frameSrc; } catch (_) { /* ignore */ }
+        armHint();
+        toast('This site tried to open outside the player — snapped back inside', 'warn');
+      } else if (href.indexOf(window.location.origin + '/webview/') === 0) {
+        lastGood = href;
+      }
+      // 'about:blank' / transitional states: ignore
+    }, 700);
+  }
 
   // record the play even though no process is spawned
   api.post('/api/games/' + g.id + '/touch').then(() => refresh(true)).catch(() => {});
